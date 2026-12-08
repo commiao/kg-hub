@@ -1,4 +1,4 @@
-"""skills/kg-model-eval 与代码对账：frontmatter 与 manifest 一致；skill 里写的子命令都存在；写出来的准入门槛与 THRESHOLDS 一致。
+"""skills/kg-hub-model-eval-private 与代码对账：frontmatter 与 manifest 一致；skill 里写的子命令都存在；写出来的准入门槛与 THRESHOLDS 一致。
 
 skill 会分发到 qoder / codex / cursor / DSH 等工具，别的会话照着它跑——文档与代码一旦对不上，就是跨会话的误导。
 """
@@ -21,7 +21,7 @@ from tools import extract_runtime as rt
 from tools import extract_regression as regression
 from tools import extract_evaluation as evaluation
 
-SKILL = _Path(__file__).resolve().parent.parent / "skills" / "kg-model-eval"
+SKILL = _Path(__file__).resolve().parent.parent / "skills" / "kg-hub-model-eval-private"
 
 
 def subcommands(main) -> set[str]:

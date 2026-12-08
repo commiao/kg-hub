@@ -1,5 +1,5 @@
 ---
-name: kg-query
+name: kg-hub-query-private
 version: 1.0.0
 description: 跨工具中央知识图谱查询 (kg-hub) - 当本地 MEMORY.md / memory_search 找不到答案时, 查 Mac 上 Cursor/Codex/Claude Code 累积的工程记忆
 user-invocable: true
