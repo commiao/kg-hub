@@ -1,5 +1,5 @@
 ---
-name: kg-model-eval
+name: kg-hub-model-eval-private
 description: kg-hub 抽取模型对比的统一入口（冒烟、准入、盲测、多模型战役）。只在用户以「使用kg-hub对比模型」开头时使用（可加【】，后面用 + 或空格接内容），例如「使用kg-hub对比模型+冒烟 A、B、C」「使用kg-hub对比模型+准入 A、B」「使用kg-hub对比模型+盲测」「使用kg-hub对比模型+A、B、C 20个一轮 共1000条」。在 Claude Code、qoder、codex、cursor、DSH 里都按同一套命令跑（tools/extract_bench.py、tools/extract_campaign.py），先把意图解析成计划、报预计花费、确认后再执行。
 ---
 

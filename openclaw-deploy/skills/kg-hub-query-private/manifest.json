@@ -1,0 +1,36 @@
+{
+  "protocol_version": 0,
+  "skill_id": "kg-hub-query-private",
+  "name": "kg-hub-query-private",
+  "scope": "project",
+  "ownership": "self",
+  "project": {
+    "id": "kg-hub",
+    "name": "kg-hub"
+  },
+  "provenance": {
+    "ownership": "self",
+    "repository": "https://github.com/commiao/kg-hub"
+  },
+  "targets": [
+    "cc-switch",
+    "codex",
+    "openclaw",
+    "claude-code",
+    "cursor",
+    "qoder",
+    "doubao",
+    "workbuddy"
+  ],
+  "exclude": [
+    "__pycache__",
+    "*.pyc",
+    ".DS_Store",
+    "*.bak*",
+    "*.before-*"
+  ],
+  "security": {
+    "contains_secrets": false,
+    "encryption": "none"
+  }
+}

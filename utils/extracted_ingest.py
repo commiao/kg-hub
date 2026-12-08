@@ -506,7 +506,7 @@ async def _resolve_alias(driver, group_id: str, lname: str) -> list[dict]:
     """名字 lname（_norm_key 后）作为节点治理旧名指向的活 Entity，按 uuid 排序；每行带 alias（存着的旧名写法）
     与 via（merged_names / previous_names / merged_into）。调用方只在恰好一个时复用。
 
-    规则（与 skills/kg-model-eval/references/quality.md「跨来源的重复节点走节点级治理」一致）：
+    规则（与 skills/kg-hub-model-eval-private/references/quality.md「跨来源的重复节点走节点级治理」一致）：
     - 只在当前名字精确匹配没命中时才查：活 Entity 就叫这个名字时用它，即使这个名字也是别的节点的旧名
       ——别名不抢现存节点（改名去歧义后另一个对象用回旧名，应该是新节点；合并后又长回来的重复，
       dry-run 用 shadows_alias_of 标出，交给节点治理再并）；
