@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -18,6 +20,12 @@ sys.path.insert(0, str(ROOT))
 import flow_dashboard as F  # noqa: E402
 from utils import ingest_timing  # noqa: E402
 from utils import flow_metrics  # noqa: E402
+
+# launchd does not inherit interactive shells' Homebrew or installer paths.
+# Resolve Node for these tests only, leaving the worker's PATH unchanged.
+NODE = shutil.which("node")
+if NODE is None and sys.platform == "darwin":
+    NODE = shutil.which("node", path="/usr/local/bin:/opt/homebrew/bin")
 
 NOW = datetime(2026, 9, 28, 4, 30, tzinfo=timezone.utc)
 SERVER = (ROOT / "kg_hub_server.py").read_text("utf-8")
@@ -452,10 +460,8 @@ class TimeRangeTests(unittest.TestCase):
         asyncio.run(F._graph_period(driver,100,start,NOW))
         self.assertEqual(driver.execute_query.call_args.kwargs["until"],NOW.isoformat())
 
+    @unittest.skipUnless(NODE, "node is needed for dashboard JavaScript")
     def test_all_presets_render_with_one_axis_and_preserve_url(self):
-        import shutil, subprocess
-        if not shutil.which("node"):
-            self.skipTest("node is needed for dashboard JavaScript smoke test")
         for key in F.RANGE_LABELS:
             w=F.time_range(key,NOW)
             rows=F.key_metric_trends(now=F._parse_ts(w["end"]),window_start=F._parse_ts(w["start"]),
@@ -475,13 +481,11 @@ if((elements['time-ranges'].innerHTML.match(/<a /g)||[]).length!==8)throw Error(
 if(!elements.keytrends.innerHTML.includes(axisLabel(chartStart)))throw Error('axis start');
 if(!elements.keytrends.innerHTML.includes(axisLabel(chartEnd)))throw Error('axis end');
 """
-            result=subprocess.run(["node","-e",harness+script],capture_output=True,text=True)
+            result=subprocess.run([NODE,"-e",harness+script],capture_output=True,text=True)
             self.assertEqual(result.returncode,0,result.stderr)
 
+    @unittest.skipUnless(NODE, "node is needed for dashboard JavaScript")
     def test_rate_chart_outlier_neither_flattens_the_axis_nor_overprints_ticks(self):
-        import shutil, subprocess
-        if not shutil.which("node"):
-            self.skipTest("node is needed for dashboard JavaScript")
         script=F._HTML.split("<script>")[1]
         helpers=script[script.index("function chartRange"):script.index("function backlogChart")]
         # 2026-10-08: one -129876/h sample among normal 0–60/h rates.
@@ -508,7 +512,7 @@ if(ft.join()!=='0,1')throw Error('flat axis ticks '+ft);
 const few=chartRange([0,30,-5000],spec);
 if(few.low!==-5000)throw Error('too few samples to call an outlier');
 """
-        result=subprocess.run(["node","-e",helpers+check],capture_output=True,text=True)
+        result=subprocess.run([NODE,"-e",helpers+check],capture_output=True,text=True)
         self.assertEqual(result.returncode,0,result.stderr)
 
     def test_refinery_partial_leading_hour_is_not_counted(self):
@@ -603,10 +607,8 @@ class ScopeSeriesTests(unittest.TestCase):
         self.assertEqual(data["refinery_queue_trends"]["rows"], [])
         self.assertIsNone(data["refinery_queue_trends"]["first_at"])
 
+    @unittest.skipUnless(NODE, "node is needed for dashboard JavaScript")
     def test_thinned_month_still_draws_lines_not_scattered_dots(self):
-        import shutil, subprocess
-        if not shutil.which("node"):
-            self.skipTest("node is needed for dashboard JavaScript")
         w = F.time_range("month", NOW)
         data = build()
         data.update(time_range=w, range_options=F.RANGE_LABELS,
@@ -624,15 +626,13 @@ const live=elements.backlogtrends.innerHTML.split('<div class=trend>')[1];
 if((live.match(/<polyline/g)||[]).length!==2)throw Error('expected one line per series');
 if(live.includes('<circle'))throw Error('hour-apart samples broken into dots');
 """
-        result = subprocess.run(["node", "-e", harness + script + check], capture_output=True, text=True)
+        result = subprocess.run([NODE, "-e", harness + script + check], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class QueueRateChartTests(unittest.TestCase):
+    @unittest.skipUnless(NODE, "node is needed for dashboard JavaScript")
     def test_cards_charts_and_hover_use_the_same_rate_without_losing_raw_samples(self):
-        import shutil, subprocess
-        if not shutil.which("node"):
-            self.skipTest("node is needed for dashboard JavaScript")
         w = F.time_range("day", NOW)
         levels = []
         for minutes, rate in ((60, None), (30, -20), (2, 0)):
@@ -689,7 +689,7 @@ if(!readout.innerHTML.includes('-20 条/小时'))throw Error('worker hover does 
 showBacklogPoint(svg,0);
 if(!readout.innerHTML.includes('无样本'))throw Error('missing sample displayed as zero');
 """
-                result = subprocess.run(["node", "-e", harness + script + check], capture_output=True, text=True)
+                result = subprocess.run([NODE, "-e", harness + script + check], capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
 
