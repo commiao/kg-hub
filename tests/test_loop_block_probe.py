@@ -2,16 +2,21 @@
 import asyncio
 import pathlib
 import subprocess
+import threading
 import time
 import unittest
+from unittest.mock import patch
 
-from utils.loop_block_probe import LoopBlockProbe
+from utils.loop_block_probe import LoopBlockProbe, SAMPLE
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
-def _blocking_helper():
-    time.sleep(0.6)
+def _blocking_helper(wakes=None):
+    if wakes is None:
+        time.sleep(0.6)
+    elif not wakes.wait(timeout=5):
+        raise AssertionError("watcher did not complete the sample window")
 
 
 def _library_blocking_helper():
@@ -28,7 +33,23 @@ class LoopBlockProbeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_blocking_call_is_charged_to_its_site(self):
         probe = await self._probe()
-        _blocking_helper()
+        # launchd can coalesce timer wakeups. Keep the loop blocked for
+        # 0.6s worth of actual watcher ticks, independent of the result
+        # being asserted. Leave the real clock, stack and accounting intact.
+        wakes = threading.Event()
+        wait = probe._stop.wait
+        remaining = round(0.6 / SAMPLE)
+
+        def count_wait(interval):
+            nonlocal remaining
+            stopped = wait(interval)
+            remaining -= 1
+            if remaining == 0:
+                wakes.set()
+            return stopped
+
+        with patch.object(probe._stop, "wait", count_wait):
+            _blocking_helper(wakes)
         await asyncio.sleep(0.1)
         stalled, stalls, top = probe.snapshot()
         self.assertEqual(stalls, 1)
