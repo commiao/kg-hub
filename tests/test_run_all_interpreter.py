@@ -86,6 +86,32 @@ class Sandbox:
 
 class InterpreterSelectionTests(unittest.TestCase):
 
+    def test_adapter_build_or_import_error_stops_before_tests_and_cleans_up(self):
+        for pattern in ("tools/build_eval_adapter.py", "*kg_hub_eval"):
+            with self.subTest(pattern=pattern):
+                box = Sandbox(self)
+                box.stub(box.repo_venv_python, GOOD.replace(
+                    '[ "$1" = "-c" ] && exit 0',
+                    f'case "$*" in {pattern}*) echo dependency-error >&2; exit 1;; esac'))
+                done = box.run(TMPDIR=str(box.tmp))
+                self.assertEqual(done.returncode, 125, done.stdout)
+                self.assertIn("dependency-error", done.stdout + done.stderr)
+                self.assertEqual(box.interpreters_that_ran_tests(), [])
+                self.assertEqual(list(box.tmp.glob("kg-test.*")), [])
+
+    def test_failures_keep_traceback_and_count_files(self):
+        box = Sandbox(self)
+        box.stub(box.repo_venv_python, GOOD.replace("echo OK", """
+case "$1" in
+  tests/test_*) echo 'Traceback: original site' >&2; echo 'FAILED (errors=3)'; exit 1;;
+esac"""))
+        (box.repo / "tests/test_second.py").touch()
+        done = box.run(TMPDIR=str(box.tmp))
+        self.assertEqual(done.returncode, 2, done.stdout)
+        self.assertEqual(done.stdout.count("Traceback: original site"), 2)
+        self.assertIn("2 个文件失败", done.stdout)
+        self.assertFalse(list(box.tmp.glob("kg-test.*")))
+
     def test_no_usable_interpreter_stops_before_running_any_test(self):
         box = Sandbox(self)
         done = box.run()
