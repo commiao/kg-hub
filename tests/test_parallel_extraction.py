@@ -16,6 +16,17 @@ from utils.graphiti_parallel import (ReadDependencies, GraphReadConflict,
                                      _interval_wall_seconds, finish_optimistic_episode)
 
 
+def setUpModule():
+    # Never contend with live ingestion or advance its generation during a test.
+    from utils import writer_lock
+    tmp = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(tmp.cleanup)
+    locks = Path(tmp.name)
+    scope = patch.multiple(writer_lock, LOCK_DIR=locks, LOCK_FILE=locks / "writer.lock")
+    scope.start()
+    unittest.addModuleCleanup(scope.stop)
+
+
 class Graph:
     def __init__(self):
         self.value = 0

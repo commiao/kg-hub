@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Build a namespaced, source-free business dependency closure. No production config/secrets."""
+import argparse
 import ast
 import hashlib
 import json
@@ -9,7 +10,14 @@ import subprocess
 from pathlib import Path
 
 ROOT=Path(__file__).resolve().parents[1]
-TARGET=ROOT/'adapters/evaluation/src/kg_hub_eval/business'
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--stage-dir', type=Path, help='Build a disposable import tree for tests')
+args = parser.parse_args()
+package = ROOT / 'adapters/evaluation/src/kg_hub_eval'
+if args.stage_dir:
+    package = Path(shutil.copytree(package, args.stage_dir / 'kg_hub_eval',
+                                   ignore=shutil.ignore_patterns('__pycache__', '*.pyc')))
+TARGET=package/'business'
 ASSETS=TARGET.parent/'assets'
 ASSETS.mkdir(exist_ok=True)
 files=['schema.py','utils/extracted_ingest.py','utils/embedding_profile.py','utils/single_pass_extract.py',

@@ -15,7 +15,7 @@
 # 原来的写法是「venv 不在就静默退回 python3」。2026-10-18 实测：本机仓库内 venv 已经
 # 不存在，退回的系统 python3 没有 graphiti_core，125 个文件红 18 个；换成有依赖的
 # 解释器后只剩 2 个，也就是 16 个是环境造成的，真正的 2 条红埋在里面。退出码就是
-# 失败文件数，发布门读的正是它，而它分不出哪些是环境、哪些是代码。
+# 失败文件数（超过 124 时返回 126），仅靠它分不出哪些是环境、哪些是代码。
 cd "$(dirname "$0")/.." || exit 1
 # Each file is launched as a script, so Python otherwise puts tests/ rather
 # than the repository root on sys.path. Keep the project modules importable.
@@ -47,6 +47,29 @@ if ! probe=$("$PY" -c 'import graphiti_core' 2>&1); then
     exit 125
 fi
 echo "解释器: $PY"
+# 在临时目录生成本次检出的评测适配器，不改工作树、共享 venv 或已发布产物。
+stage=$(mktemp -d "${TMPDIR:-/tmp}/kg-test.XXXXXXXX") || exit 125
+trap 'rm -rf "$stage"' EXIT
+trap 'exit 125' HUP INT TERM
+core="$HOME/.local/share/llm-eval/releases/1225832d2b042791e62b680827fcf9286ec18db2/src"
+if ! "$PY" tools/build_eval_adapter.py --stage-dir "$stage"; then
+    echo "❌ 评测适配器构建失败，未运行任何用例"
+    exit 125
+fi
+# 其他开发环境可在选定解释器中安装同版本的 llm-eval。
+PYTHONPATH="$stage:$core:$PWD"
+export PYTHONDONTWRITEBYTECODE=1
+if ! "$PY" -c '
+import llm_eval
+if llm_eval.__version__ != "0.1.2":
+    raise RuntimeError("需要 llm-eval 0.1.2")
+from kg_hub_eval.business import schema
+from kg_hub_eval.business.utils import extracted_ingest, single_pass_extract
+from llm_eval.executors import launcher
+'; then
+    echo "❌ 评测依赖不可用，未运行任何用例。请核对 llm-eval 0.1.2 和本次构建的 kg_hub_eval"
+    exit 125
+fi
 fail=0
 for f in tests/test_*.py; do
     out=$("$PY" "$f" 2>&1)
@@ -55,10 +78,12 @@ for f in tests/test_*.py; do
     if [ $rc -eq 0 ]; then
         printf '  ✅ %-38s %s\n' "$(basename "$f")" "$last"
     else
-        printf '  ❌ %-38s %s\n' "$(basename "$f")" "$last"
+        printf '  ❌ %s (rc=%s)\n%s\n' "$(basename "$f")" "$rc" "$out"
         fail=$((fail + 1))
     fi
 done
 echo ""
 [ $fail -eq 0 ] && echo "全部通过" || echo "$fail 个文件失败"
+# 退出状态只有八位，文件数增长后也不能把失败截断成成功。
+[ "$fail" -lt 125 ] || exit 126
 exit $fail
