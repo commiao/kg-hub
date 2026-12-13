@@ -350,10 +350,15 @@ class ParallelCommitTests(unittest.IsolatedAsyncioTestCase):
             graph = Graph(); driver = Driver(graph)
             graphiti = SimpleNamespace(driver=driver, clients=SimpleNamespace(driver=driver))
             gate = asyncio.Lock(); held = False; prepared = 0; both = asyncio.Event()
+            first_writers = asyncio.Barrier(2)
             commits=[]; model_rounds=[]
             @asynccontextmanager
             async def lock(**kwargs):
                 nonlocal held
+                # Both original rounds must pass early validation before
+                # either writes. A rebase runs alone after the first commit.
+                if not commits:
+                    await first_writers.wait()
                 async with gate:
                     held=True
                     try: yield
@@ -399,6 +404,8 @@ class ParallelCommitTests(unittest.IsolatedAsyncioTestCase):
             prepare=[m for m in logs.output if '[ingest:parallel_prepare]' in m]
             self.assertEqual((len(timing),len(conflict)),(2,1))
             self.assertEqual(len(prepare), 3)
+            self.assertEqual(sum('round=0 ' in line for line in prepare), 2)
+            self.assertNotIn('prevalidated=1', conflict[0])
             for field in ('nodes=', 'edges=', 'attributes=', 'embeddings=',
                           'other=', 'graph_reads=1', 'graph_read_wall=',
                           'graph_other_wall='):

@@ -287,8 +287,20 @@ class RecoveryManagerTests(unittest.TestCase):
         import plistlib
         self.prepare()
         output = self.root / 'service.plist'
-        manager.service_plist(self.c['id'], output)
+        # The deployment worker has a system-only PATH. Exercise real CLI
+        # discovery without depending on the developer's interactive shell.
+        tools = self.root / 'bin'
+        tools.mkdir()
+        with mock.patch.dict(os.environ, {'PATH': str(tools)}):
+            with self.assertRaisesRegex(ValueError, 'native CLI unavailable'):
+                manager.service_plist(self.c['id'], output)
+            self.assertFalse(output.exists())
+            native_cli = tools / 'codex'
+            native_cli.write_text('#!/bin/sh\nexit 1\n')
+            native_cli.chmod(0o700)
+            manager.service_plist(self.c['id'], output)
         p = plistlib.loads(output.read_bytes())
+        self.assertEqual(p['EnvironmentVariables']['PATH'].split(os.pathsep)[0], str(tools))
         self.assertEqual(p['StartInterval'], 45)
         self.assertIn('/current/tools/extract', p['ProgramArguments'][0])
         self.assertNotIn('LLM_EVAL_DELEGATED_BACKEND', p['EnvironmentVariables'])
