@@ -59,7 +59,58 @@ window_change_requested=0
 REFINERY_WINDOW_TXN_DIR="$SRC/.release-window-transaction"
 REFINERY_WINDOW_TXN_RECORD="$REFINERY_WINDOW_TXN_DIR/active"
 REFINERY_WINDOW_TXN_BACKUP="$REFINERY_WINDOW_TXN_DIR/.env.before"
-restore_producers() { :; }   # 真正的实现在排空那一步覆盖它；trap 早于它设置
+PRODUCERS=""
+
+# Preserve deliberately stopped background jobs on ordinary upgrades and
+# rollback. Missing services still follow the install plan. An explicit
+# KG_HUB_SERVICES list can opt stopped jobs back in.
+plan_background_jobs() {
+  local states svc state selected=""
+  PRODUCERS=""
+  if [ "${DRY_RUN:-0}" = 1 ]; then
+    say "  [dry-run] 实际执行时按现有容器状态筛选后台任务"
+    return 0
+  fi
+  states=$(on_nas "$DK ps -a --filter 'label=com.docker.compose.project=$PROJECT' --format '{{.Label \"com.docker.compose.service\"}} {{.State}}'") || die "无法核实后台任务状态"
+  for svc in $SERVICES; do
+    case "$svc" in
+      ingester|refinery|journal_prune)
+        state=$(printf '%s\n' "$states" | awk -v s="$svc" '$1 == s {print $2}')
+        case "$state" in
+          running)
+            if [ "$svc" != journal_prune ]; then
+              PRODUCERS="${PRODUCERS:+$PRODUCERS }$svc"
+            fi ;;
+          exited|created)
+            if [ -z "${KG_HUB_SERVICES:-}" ]; then
+              say "  保持后台任务 $svc 停用"
+              continue
+            fi ;;
+          "") ;;  # not installed yet
+          *) die "后台任务 $svc 状态不明确，停止发布" ;;
+        esac ;;
+    esac
+    selected="${selected:+$selected }$svc"
+  done
+  [ -n "$selected" ] || die "没有待发布服务"
+  SERVICES=$selected
+}
+
+restore_producers() {
+  [ "$producers_stopped" = 1 ] && [ -n "$PRODUCERS" ] || return 0
+  say "  恢复原本运行的生产者 $PRODUCERS"
+  on_nas "cd $SRC && $DK compose -f $COMPOSE_BASE -f $COMPOSE_GATEWAY_OVERRIDE -p $PROJECT start $PRODUCERS" \
+    || say "  ⚠ 请核查生产者状态：$PRODUCERS"
+  producers_stopped=0
+}
+
+stop_running_producers() {
+  [ -n "$PRODUCERS" ] || return 0
+  producers_stopped=1
+  on_nas "cd $SRC && $DK compose -f $COMPOSE_BASE -f $COMPOSE_GATEWAY_OVERRIDE -p $PROJECT stop -t 30 $PRODUCERS" \
+    || die "未能停止生产者，发布中止"
+}
+
 acquire_lock() {
   [ "${DRY_RUN:-0}" = 1 ] && return 0
   ssh "${SSH_OPTS[@]}" "$NAS" "set -eu
@@ -628,21 +679,8 @@ fi
 # **别再按「每条约 3 分钟」估**：2026-09-20 实测最长一次成功入图 1091.8s，而光是
 # 等写锁最坏就要 1155s。预算改为从 utils/ingest_budget.py 派生（见下）。
 say "[4/6] 排空：停生产者，等在飞的抽取归零（等的是在飞，不是积压）"
-producers_stopped=0
-# 生产者一旦停下，就必须保证它们能起回来：发布在这之后任何一步失败而没人管，
-# 整条采集就静悄悄停了，比发布失败本身严重得多。
-restore_producers() {
-  [ "$producers_stopped" = 1 ] || return 0
-  say "  恢复生产者 refinery / ingester"
-  on_nas "cd $SRC && $DK compose -f $COMPOSE_BASE -f $COMPOSE_GATEWAY_OVERRIDE -p $PROJECT start refinery ingester" \
-    || say "  ⚠ 生产者没起回来，需要人工：docker compose -f $COMPOSE_BASE -f $COMPOSE_GATEWAY_OVERRIDE -p $PROJECT start refinery ingester"
-  producers_stopped=0
-}
-if on_nas "cd $SRC && $DK compose -f $COMPOSE_BASE -f $COMPOSE_GATEWAY_OVERRIDE -p $PROJECT stop -t 30 refinery ingester"; then
-  producers_stopped=1
-else
-  say "  （生产者没停成，继续——最坏是多等一会儿）"
-fi
+plan_background_jobs
+stop_running_producers
 # 排空预算与 refinery 的轮询上限、服务端的写锁上限同源（utils/ingest_budget.py）。
 # 原先是写死的 60 轮 × 5s = 300s，依据是上面那句「每条约 3 分钟」—— 2026-09-20 实测
 # 一次**成功**入图 elapsed=1091.8s，那个假设不成立，于是窗口期内发布几乎必然先撞
