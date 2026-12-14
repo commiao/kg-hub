@@ -727,9 +727,13 @@ async def inspect_graph_commit_materialization(driver, *, episode, nodes,
         uuids=list(expected_nodes))
     actual_nodes = {row.get("uuid") for row in node_rows
                     if row.get("group_id") == episode.group_id}
+    # Bind edges by UUID first. Endpoint labels on MATCH (or an inline
+    # labels(a) predicate) make FalkorDB scan nodes before the edge index.
+    # Project the labels before filtering so both endpoints still require Entity.
     edge_rows, _, _ = await driver.execute_query(
-        "MATCH (a:Entity)-[r:RELATES_TO]->(b:Entity) "
-        "WHERE r.uuid IN $uuids "
+        "MATCH (a)-[r:RELATES_TO]->(b) WHERE r.uuid IN $uuids "
+        "WITH a, b, r, labels(a) AS src_labels, labels(b) AS dst_labels "
+        "WHERE 'Entity' IN src_labels AND 'Entity' IN dst_labels "
         "RETURN r.uuid AS uuid, r.group_id AS group_id, "
         "a.uuid AS source_uuid, b.uuid AS target_uuid",
         uuids=list(expected_edges))
