@@ -102,7 +102,7 @@ class ReleaseScriptTests(unittest.TestCase):
         lines = self.code.splitlines()
         calls = [i for i, l in enumerate(lines) if l.strip() == "ensure_compose_parses"]
         self.assertEqual(len(calls), 1, "预检没有被调用，或被调用了多次")
-        stops = [i for i, l in enumerate(lines) if "stop -t 30 refinery ingester" in l]
+        stops = [i for i, l in enumerate(lines) if l.strip() == "stop_running_producers"]
         self.assertTrue(stops, "找不到停生产者那一步，锚点失效了")
         self.assertLess(calls[0], stops[0], "预检排在停生产者之后，等于没检")
 
@@ -228,7 +228,9 @@ class ConcurrencyAndDrainTests(unittest.TestCase):
         cutover = self.code.index('say "[5/6]')
         swap = self.code.index("up -d --no-deps --no-build", cutover)
         self.assertLess(drain, swap, "排空必须在换容器之前")
-        self.assertIn("stop -t 30 refinery ingester", self.code)
+        self.assertIn("stop -t 30 $PRODUCERS", self.code)
+        self.assertIn("plan_background_jobs\nstop_running_producers", self.code)
+        self.assertLess(self.code.index("\nstop_running_producers\n"), swap)
 
     def test_drain_distinguishes_a_missing_field_from_zero(self):
         # 字段缺失 = 线上还是旧版本（只能盲等）；值为 0 = 真的排空了。用 sed 抠
@@ -348,18 +350,17 @@ printf 'waited:%s\\n' "$waited"
         # 生产者停下之后任何一步失败而没人管，整条采集就静悄悄停了——比发布
         # 失败本身严重得多。
         self.assertIn("restore_producers", self.code)
-        self.assertIn("start refinery ingester", self.code)
+        self.assertIn("start $PRODUCERS", self.code)
         # trap 交给统一出口；该出口同时会恢复受控的 .env 事务。
         self.assertIn("trap 'release_exit'", self.code)
         exit_handler = self.code.split("release_exit()", 1)[1][:500]
         self.assertIn("restore_producers", exit_handler)
 
     def test_restore_producers_is_defined_before_the_trap_installs_it(self):
-        # trap 在拿锁时就装好，而真正的实现在排空那一步才出现：中间任何一次 die
-        # 都会调到它，所以必须先有一个占位定义。
-        placeholder = self.code.index("restore_producers() { :; }")
+        # 拿锁后中止也要能调用恢复函数。实现必须在注册 trap 之前定义。
+        restore_at = self.code.index("restore_producers() {")
         trap_at = self.code.index("trap 'release_exit")
-        self.assertLess(placeholder, trap_at)
+        self.assertLess(restore_at, trap_at)
 
     def test_the_drain_waits_for_in_flight_not_for_the_backlog(self):
         # 积压有几千条、要跑几个月；等积压等于永远发不了。这条必须写死在文档里，

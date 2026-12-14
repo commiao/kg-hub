@@ -105,6 +105,12 @@ class CandidateSnapshotTests(unittest.IsolatedAsyncioTestCase):
             return await inspect_graph_commit_materialization(
                 driver, episode=episode, nodes=[node], entity_edges=[edge])
         self.assertEqual((await inspect())["phase"], "core_materialized")
+        # Keep both label checks behind the projection. Moving them onto the
+        # pattern turns this bounded lookup into a node scan on FalkorDB.
+        query, = (q for q in driver.calls if "RELATES_TO" in q)
+        self.assertIn("MATCH (a)-[r:RELATES_TO]->(b) WHERE r.uuid IN $uuids ", query)
+        self.assertIn("WITH a, b, r, labels(a) AS src_labels, labels(b) AS dst_labels "
+                      "WHERE 'Entity' IN src_labels AND 'Entity' IN dst_labels ", query)
         driver.missing = "edge"
         self.assertEqual((await inspect())["missing"]["entity_edges"], [edge.uuid])
         driver.missing = "episode"
