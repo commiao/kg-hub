@@ -761,6 +761,9 @@ def run_pool(cid: str, model: str, *, poll: float = 15, max_stalled: int = 3,
         from tools.campaign_migration import valid_migration
         if not valid_migration(c, d):
             raise ValueError("existing unslotted history requires explicit migration; cannot duplicate the original worker")
+    # Resolve the policy before starting slots. Importing it while handling
+    # a refusal can let a delayed peer launch before the stop is visible.
+    from tools.campaign_recovery_manager import config, isolated_slot_failure
     stop = threading.Event()
 
     def work(slot):
@@ -779,8 +782,8 @@ def run_pool(cid: str, model: str, *, poll: float = 15, max_stalled: int = 3,
             result = {"model": model, "slot": slot, "state": "blocked",
                       "reason": type(exc).__name__, "message": str(exc)}
         if result["state"] not in ("complete", "drained"):
-            from tools.campaign_recovery_manager import config, isolated_slot_failure
-            if not config(d).get('enabled') or not isolated_slot_failure(result):
+            # Systemic refusals always stop dispatch, independent of disk I/O.
+            if not isolated_slot_failure(result) or not config(d).get('enabled'):
                 stop.set()
         return {**result, "slot": slot}
 
