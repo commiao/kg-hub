@@ -192,6 +192,14 @@ class ParallelCampaignTests(unittest.TestCase):
         self.assertEqual(out["state"], "blocked")
         self.assertEqual(out["success"], 0)
 
+    def test_approval_refusal_stops_without_reading_recovery_policy(self):
+        refusal = {"state": "blocked", "reason": "approval_rejected"}
+        with mock.patch.object(s, "run", return_value=refusal), \
+                mock.patch("tools.campaign_recovery_manager.config") as policy:
+            out = s.run_pool(self.c["id"], "m", poll=0.01, stagger=0)
+        policy.assert_not_called()
+        self.assertEqual(out["state"], "blocked")
+
     def test_real_native_processes_receive_slot_bindings_and_resume_without_overrunning_quota(self):
         binary, code = self.root / "bin", self.root / "code"
         binary.mkdir()
