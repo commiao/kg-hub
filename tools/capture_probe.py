@@ -351,6 +351,9 @@ def probe_openclaw(vps_host: str | None = OPENCLAW_VPS) -> list[dict]:
         oc_state, oc_note = GREY, "读不到 VPS push.log（ssh 不通或路径变了）"
     elif push_idle > 6 * 3600:
         oc_state, oc_note = RED, f"直推日志静默 {human_idle(push_idle)}（每 30min 应写一行）= 装置已停"
+    elif re.search(r"\[raw\] (?:stopped|unconfirmed)\b", push_last):
+        # A fresh log entry can also be an unresolved receipt, never a successful push.
+        oc_state, oc_note = RED, "胶囊原文同步未确认，请核对来源清单与回执"
     elif push_idle > 2 * 3600:
         oc_state, oc_note = AMBER, f"直推日志 {human_idle(push_idle)}前更新，慢于 30min 周期"
     else:
@@ -975,6 +978,7 @@ def probe_sync(local_max: int | None, nas_host: str | None) -> dict:
 
 
 NAS_REFINERY_STATUS = "/volume2/4T/kg-hub-data/refinery-state/status.json"
+NAS_RAW_STATUS = "/volume2/4T/kg-hub-data/raw-sync-state/status.json"
 REFINERY_STALE_S = 15 * 60       # heartbeat_at 超过这么久没更新 = refinery 可能死了
 # A brief Docker/log sink hiccup must page someone, but a historical count must
 # not hold the topology red forever after logging has recovered.
@@ -993,7 +997,52 @@ def timestamp_age(value: object) -> int | None:
         return None
 
 
-def probe_nas_chain(nas_host: str | None, local_max: int | None) -> list[dict]:
+def _archive_consumers(out, enabled, container, command_ok, status, ps_error):
+    """The refinery name is shared. A running legacy command is an incident."""
+    rf, ig = out[1], out[2]
+    weekly = {"id": "weekly_report", "layer": "consumer", "label": "图谱周报"}
+    out.append(weekly)
+    for node, name in ((ig, "kg-hub-ingester"), (weekly, "kg-hub-weekly-report"),
+                       (rf, "kg-hub-refinery")):
+        if ps_error:
+            node.update(state=RED, detail="无法核实 NAS 容器启停状态")
+        elif container(name) is not None:
+            node.update(state=RED, detail=f"{name} 在计划停用期间运行")
+        else:
+            node.update(state=GREY, detail="已按方案 B 停用")
+    if ps_error or enabled is False:
+        return
+    if enabled is not True:
+        rf.update(state=RED, detail="服务未提供有效的原文同步开关")
+        return
+    rf["label"] = "原文同步"
+    running = container("kg-hub-refinery")
+    if not running or not running.startswith("Up") or "unhealthy" in running or "Paused" in running:
+        rf.update(state=RED, detail="原文同步容器未正常运行")
+    elif not command_ok:
+        rf.update(state=RED, detail="refinery 入口与原文同步不符，请核对旧抽取循环是否重启")
+    elif not isinstance(status, dict) or status.get("component") != "raw_sync":
+        rf.update(state=RED, detail="原文同步状态文件不可用")
+    else:
+        epoch, interval = status.get("updated_at_epoch"), status.get("interval_sec")
+        last, high = status.get("last_id"), status.get("source_max_id")
+        if (any(type(n) is not int for n in (epoch, interval, last, high))
+                or not 0 <= last <= high or not 0 < interval <= 3600
+                or not 0 <= time.time() - epoch <= 2 * interval + 60):
+            rf.update(state=RED, detail="原文同步状态无效或已过期")
+        elif (status.get("status") not in ("running", "ok") or status.get("error")
+              or (status.get("status") == "ok" and status.get("pending_id") is not None)):
+            rf.update(state=RED, detail="原文同步失败，请核对未确认回执")
+        else:
+            phase = "正在同步" if status["status"] == "running" else "本轮完成"
+            rf.update(state=GREEN if last == high else AMBER,
+                      detail=f"{phase} · 已处理 ID {last} · 副本最新 ID {high}",
+                      metrics={"last_id": last, "source_max_id": high,
+                               "heartbeat_age_s": int(time.time() - epoch)})
+
+
+def probe_nas_chain(nas_host: str | None, local_max: int | None, *,
+                    health: dict | None = None) -> list[dict]:
     """NAS 侧的消费链路：副本库 → refinery / ingester 容器 → kg-hub。
 
     这段以前完全没在拓扑上 —— 图止于「传输 → kg-hub」，中间三跳是黑的。
@@ -1010,18 +1059,32 @@ def probe_nas_chain(nas_host: str | None, local_max: int | None) -> list[dict]:
         {"id": "ingester", "layer": "consumer", "label": "ingester",
          "state": GREY, "detail": "未探测"},
     ]
+    active = bool(health and (health.get("plan_b") == "active" or health.get("background_frozen") is True))
     if not nas_host:
+        if active:
+            for node in out[1:]:
+                node.update(state=RED, detail="未配置 NAS 主机，无法核实后台任务")
         return out
 
     dk = "sudo -n /var/packages/ContainerManager/target/usr/bin/docker"
+    status_path = NAS_RAW_STATUS if active else NAS_REFINERY_STATUS
+    command_check = ""
+    if active:
+        # Never include inspect output, environment or deployment secrets in
+        # the snapshot. Return only the result of the exact command comparison.
+        command_check = (
+            f"rcmd=$({dk} inspect --format '{{{{json .Config.Cmd}}}}' kg-hub-refinery 2>/dev/null); "
+            """[ "$rcmd" = '["python","-m","tools.raw_sync"]' ] && echo raw_command=ok; """
+        )
     cmd = (
         f"echo \"size=$(wc -c < '{NAS_DB}' 2>/dev/null)\"; "
         f"echo \"integ=$(sqlite3 -readonly '{NAS_DB}' 'PRAGMA integrity_check;' 2>/dev/null | head -1)\"; "
         f"echo \"max=$(sqlite3 -readonly '{NAS_DB}' 'SELECT MAX(id) FROM observations;' 2>/dev/null)\"; "
         f"echo \"mtime=$(date -r '{NAS_DB}' +%s 2>/dev/null)\"; "
-        f"echo \"status_mtime=$(date -r '{NAS_REFINERY_STATUS}' +%s 2>/dev/null)\"; "
+        f"echo \"status_mtime=$(date -r '{status_path}' +%s 2>/dev/null)\"; "
         f"echo \"refinery_started=$({dk} inspect --format '{{{{.State.StartedAt}}}}' kg-hub-refinery 2>/dev/null)\"; "
-        f"echo 'status_begin'; cat '{NAS_REFINERY_STATUS}' 2>/dev/null; echo; echo 'status_end'; "
+        f"echo 'status_begin'; cat '{status_path}' 2>/dev/null; echo; echo 'status_end'; "
+        f"{command_check}"
         f"{dk} ps --format '{{{{.Names}}}}|{{{{.Status}}}}' 2>/dev/null"
     )
     raw, err = sh(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
@@ -1029,7 +1092,7 @@ def probe_nas_chain(nas_host: str | None, local_max: int | None) -> list[dict]:
                    nas_host, cmd], timeout=30)
     if err and not raw:
         for n in out:
-            n["state"] = AMBER
+            n["state"] = RED if active else AMBER
             n["detail"] = f"NAS 探测失败（{err}）"
         return out
 
@@ -1089,6 +1152,15 @@ def probe_nas_chain(nas_host: str | None, local_max: int | None) -> list[dict]:
         js = json.loads(st_txt) if st_txt else {}
     except Exception:  # noqa: BLE001
         js = {}
+    if active:
+        _archive_consumers(out, health.get("raw_sync"), container,
+                           field("raw_command") == "ok", js, err)
+        return out
+    if health is not None and (health.get("status") != "ok"
+                               or health.get("plan_b", "off") not in ("off", "shadow")):
+        for n in out[1:]:
+            n.update(state=AMBER, detail="服务运行模式不可核实，暂不判断后台任务")
+        return out
     if cs is None:
         rf["state"] = RED
         rf["detail"] = "容器 kg-hub-refinery 不在运行"
@@ -1198,8 +1270,9 @@ def probe_kghub(url: str | None, token: str | None) -> list[dict]:
                  "state": GREY, "detail": "未配置 KG_HUB_URL"}]
     nodes = []
     h, err = http_json(f"{url}/health", timeout=6)
-    ok = bool(h) and h.get("status") == "ok"
+    ok = isinstance(h, dict) and h.get("status") == "ok"
     nodes.append({"id": "kghub", "layer": "kghub", "label": "kg-hub",
+                  "metrics": {k: h[k] for k in ("status", "plan_b", "raw_sync", "background_frozen") if ok and k in h},
                   "state": GREEN if ok else RED,
                   "detail": (f"[home-nas] {url} 健康" if ok
                              else f"[home-nas] {url} 不可达（{err or 'bad status'}）")})
@@ -1327,8 +1400,8 @@ def collect() -> dict:
     worker = probe_worker()
     sqlite_node, local_max = probe_sqlite()
     sync_node = probe_sync(local_max, nas_host)
-    nas_nodes = probe_nas_chain(nas_host, local_max)
     kg_nodes = probe_kghub(url, token)
+    nas_nodes = probe_nas_chain(nas_host, local_max, health=kg_nodes[0].get("metrics", {}))
 
     nodes = (device_nodes + tool_nodes + hook_nodes + [worker, sqlite_node, sync_node]
              + [n for n in oc_nodes if n["layer"] == "transport"] + nas_nodes + kg_nodes)

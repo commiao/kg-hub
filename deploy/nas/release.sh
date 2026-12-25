@@ -61,9 +61,280 @@ REFINERY_WINDOW_TXN_RECORD="$REFINERY_WINDOW_TXN_DIR/active"
 REFINERY_WINDOW_TXN_BACKUP="$REFINERY_WINDOW_TXN_DIR/.env.before"
 PRODUCERS=""
 
+# Only the managed NAS .env selects a mode. Refuse ambiguous assignments and
+# an accidental downgrade after the first shutdown, including on --rollback.
+PLAN_B=off
+FROZEN=0
+RAW_SYNC=0
+PRUNE_POLICY=preserve
+PLAN_B_COMPOSE=""
+DISABLE_IDS=""
+STOP_IDS=""
+ROLLBACK_SERVICES=""
+SYNC_PENDING="$SRC/.release-history/plan-b-sync-pending"
+sync_activating=0
+raw_start_requested=0
+drain_requested=0
+SYNC_ENABLED="$SRC/.release-history/plan-b-sync-enabled"
+
+load_service_policy() {
+  local policy marker
+  [ "${DRY_RUN:-0}" != 1 ] || return 0
+  policy=$(on_nas "set -eu
+    cd '$SRC'
+    awk -F= '
+      BEGIN { mode=\"off\"; sync=\"0\"; prune=\"preserve\" }
+      /^[[:space:]]*(export[[:space:]]+)?KG_HUB_(PLAN_B|RAW_SYNC|PLAN_B_PRUNE)([[:space:]=:]|\$)/ {
+        if (++seen[\$1] > 1) exit 1
+        if (/^KG_HUB_PLAN_B=(off|shadow|active)\$/) mode=\$2
+        else if (/^KG_HUB_RAW_SYNC=[01]\$/) sync=\$2
+        else if (/^KG_HUB_PLAN_B_PRUNE=(preserve|off)\$/) prune=\$2
+        else exit 1
+      }
+      END { print mode, sync, prune }
+    ' .env") || die "无法确定 NAS 上的方案 B 服务策略"
+  case "$policy" in
+    "off 0 preserve"|"shadow 0 preserve"|"active "[01]" preserve"|"active "[01]" off") ;;
+    *) die "原文同步或停用清理只能由 active 独立启用" ;;
+  esac
+  read -r PLAN_B RAW_SYNC PRUNE_POLICY <<< "$policy"
+  marker=$(on_nas "if test -f '$SRC/.release-history/plan-b-active'; then echo frozen; else echo initial; fi") \
+    || die "无法确认历史冻结状态"
+  # A compatible shadow release restores legacy reads while production of
+  # graph data remains frozen. Losing the mode is never an opt-in.
+  case "$PLAN_B:$marker" in
+    active:initial|active:frozen|shadow:frozen) FROZEN=1 ;;
+    off:initial|shadow:initial) FROZEN=0 ;;
+    *) die "已冻结的后台任务仅能回退至兼容的 shadow 或 active 版本" ;;
+  esac
+  PLAN_B_COMPOSE=""
+  if [ "$FROZEN" = 1 ]; then
+    PLAN_B_COMPOSE="-f deploy/plan-b.override.yml"
+    [ "$window_change_requested" = 0 ] || die "原文同步不使用旧图窗口"
+  fi
+  if [ "$RAW_SYNC" = 1 ]; then
+    on_nas "test ! -e '$SYNC_PENDING'" \
+      || die "上次原文同步启用未验证，先将 KG_HUB_RAW_SYNC=0 发布并核账，再单独启用"
+  fi
+  say "  NAS 期望状态 plan=$PLAN_B raw_sync=$RAW_SYNC journal_prune=$PRUNE_POLICY"
+}
+
+# The compatibility checkpoint is first published in off mode. Check the
+# image, not a file in the working tree or a possibly stale source directory.
+require_compatible_image() {
+  [ "$PLAN_B" != off ] || return 0
+  [[ "$1" =~ ^[0-9a-f]{12,40}$ ]] || die "缺少方案 B 兼容镜像标签"
+  on_nas "test \"\$($DK image inspect -f '{{index .Config.Labels \"io.kg-hub.plan-b\"}}' kg-hub-server:$1)\" = 1" \
+    || die "镜像 $1 未证明兼容独立原文，拒绝切换"
+}
+
+check_plan_b_candidate() {
+  [ "$PLAN_B" != off ] || return 0
+  require_compatible_image "$SHA"
+  require_compatible_image "$PREV"
+  if [ "$PLAN_B" = active ]; then
+    # A shadow deployment must have already published the approved canary.
+    on_nas "$DK exec kg-hub-server python -B deploy/nas/plan_b.py --before-active" \
+      || die "需先在 shadow 发布并核验 docs/ONBOARDING.md 可信原文"
+  fi
+  # The candidate and rollback image must both accept the *resolved* policy.
+  # Keep Compose's interpolated JSON on the NAS and out of Docker logs.
+  on_nas "set -eu
+    cd '$SRC'
+    resolved=\$($DK compose -f $COMPOSE_BASE -f $COMPOSE_GATEWAY_OVERRIDE $PLAN_B_COMPOSE --profile '*' -p $PROJECT config --format json)
+    for tag in '$SHA' '$PREV'; do
+      printf '%s' \"\$resolved\" | $DK run --rm -i --read-only --network none --log-driver none \
+        --entrypoint python kg-hub-server:\$tag -B deploy/nas/plan_b.py '$PLAN_B' '$RAW_SYNC' '$PRUNE_POLICY' '$DATA'
+    done" || die "方案 B 配置、原文凭证或回滚能力未通过验证"
+  if [ "$FROZEN" = 1 ]; then
+    on_nas "set -eu
+      test ! -L '$DATA/raw-sync-state'
+      mkdir -p '$DATA/raw-sync-state'
+      chmod 700 '$DATA/raw-sync-state'
+      test ! -e '$DATA/raw-sync-state/watermark.json'
+      test ! -e '$DATA/raw-sync-state/refinery-window.json'
+      if [ '$RAW_SYNC' = 1 ]; then test -f '$DATA/claude-mem/claude-mem.db'; fi" \
+      || die "原文同步状态或只读副本不符合要求"
+  fi
+}
+
+# Inventory *all* jobs even when the caller gave a partial selection. Pin
+# stop/update to the exact container IDs seen during planning, not a name
+# that Compose might have reused in the meantime.
+plan_b_jobs() {
+  local states="$1" selected="" rollback="" svc row state id action
+  DISABLE_IDS="" STOP_IDS="" RETIRED=""
+  for svc in $SERVICES; do
+    case "$svc" in
+      kg_hub_server|device_liveness|watchdog) selected="${selected:+$selected }$svc" ;;
+      ingester|refinery|journal_prune|weekly_report) ;;
+      *) die "方案 B 服务选择无效" ;;
+    esac
+  done
+  [[ " $selected " = *" kg_hub_server "* && " $selected " = *" watchdog "* ]] \
+    || die "方案 B 需要同时发布服务端和监控"
+  rollback=$selected
+  for svc in ingester refinery journal_prune weekly_report; do
+    row=$(printf '%s\n' "$states" | awk -v s="$svc" '$1 == s {print $2, $3}')
+    state=${row%% *}
+    id=${row#* }
+    if [ -n "$row" ]; then
+      [[ "$id" =~ ^[0-9a-f]{12,64}$ ]] || die "$svc 身份重复或状态不明"
+      case "$state" in running|created|exited) ;; *) die "$svc 状态不明" ;; esac
+    fi
+    action=preserve
+    if [ "$FROZEN" = 1 ]; then
+      case "$svc" in
+        ingester|weekly_report) action=retire ;;
+        journal_prune) [ "$PRUNE_POLICY" != off ] || action=retire ;;
+        refinery)
+          action=retire
+          if [ "$RAW_SYNC" = 1 ]; then
+            [[ " $SERVICES " = *" refinery "* ]] || die "已要求原文同步但发布清单未包含 refinery"
+            action=raw
+          fi ;;
+      esac
+    fi
+    if [ "$action" = preserve ] && [ "$state" != running ]; then
+      [ "$FROZEN" = 1 ] || continue
+      action=retire
+    fi
+    if [ "$action" = retire ]; then
+      RETIRED="${RETIRED:+$RETIRED }$svc"
+      [ -z "$id" ] || DISABLE_IDS="${DISABLE_IDS:+$DISABLE_IDS }$id"
+      [ "$state" != running ] || STOP_IDS="${STOP_IDS:+$STOP_IDS }$id"
+      continue
+    fi
+    [[ " $SERVICES " = *" $svc "* ]] || continue
+    if [ "$action" = raw ]; then
+      # Only a normal release with explicit RAW_SYNC=1 may activate a new
+      # sync. Never restore or restart a pre-existing extraction command.
+      if [ "$state" = running ]; then
+        local cmd
+        cmd=$(on_nas "$DK inspect -f '{{json .Config.Cmd}}' $id") || die "无法核实 refinery 命令"
+        if [ "$cmd" = '["python","-m","tools.raw_sync"]' ]; then
+          rollback="$rollback $svc"
+          PRODUCERS=refinery
+        else
+          STOP_IDS="${STOP_IDS:+$STOP_IDS }$id"
+          DISABLE_IDS="${DISABLE_IDS:+$DISABLE_IDS }$id"
+        fi
+      fi
+      if [[ " $rollback " != *" refinery "* ]]; then
+        [ "$mode" != rollback ] || die "回滚不能首次启用原文同步，需先保持 RAW_SYNC=0"
+        on_nas "test ! -e '$SYNC_ENABLED'" || die "原文同步此前已启用但现已停止，须先发布 KG_HUB_RAW_SYNC=0"
+      fi
+    else
+      rollback="$rollback $svc"
+      case "$svc" in ingester|refinery) PRODUCERS="${PRODUCERS:+$PRODUCERS }$svc" ;; esac
+    fi
+    selected="$selected $svc"
+  done
+  SERVICES=$selected
+  ROLLBACK_SERVICES=$rollback
+  say "  候选 ${SERVICES}，回滚 ${ROLLBACK_SERVICES}"
+}
+
+# A first enablement is different from a restart. If interrupted, leave a
+# non-secret record and require an explicit disabled release before retrying.
+# Do not restore or rewrite operator-owned settings in the NAS .env.
+begin_sync_activation() {
+  [ "$RAW_SYNC" = 1 ] && [[ " $ROLLBACK_SERVICES " != *" refinery "* ]] || return 0
+  on_nas "set -eu
+    set -C
+    printf '%s candidate=%s previous=%s RAW_SYNC=1 previous_worker=inactive\\n' \"\$(date -Iseconds)\" '$SHA' '$PREV' > '$SYNC_PENDING'" \
+    || die "无法安全记录首次原文同步启用"
+  sync_activating=1
+  drain_note "raw-sync activation sha=$SHA prev=$PREV"
+}
+
+stop_first_sync() {
+  local states id
+  say "  首次启用失败。保留配置和失败记录，请以 KG_HUB_RAW_SYNC=0 发布并核账，禁止盲目重试"
+  drain_note "raw-sync activation failed sha=$SHA prev=$PREV, operator reconciliation required"
+  states=$(service_inventory) || return 1
+  id=$(printf '%s\n' "$states" | awk '$1 == "refinery" {print $3}')
+  if [ -n "$id" ]; then
+    [[ "$id" =~ ^[0-9a-f]{12,64}$ ]] || return 1
+    on_nas "$DK update --restart=no $id && $DK stop -t 30 $id" || return 1
+  fi
+  RETIRED="$RETIRED refinery"
+  sync_activating=0
+}
+
+finish_sync_activation() {
+  sync_activating=0
+  [ "$FROZEN" = 1 ] || return 0
+  on_nas "set -eu
+    if [ '$RAW_SYNC' = 1 ]; then touch '$SYNC_ENABLED'; else rm -f '$SYNC_ENABLED'; fi
+    if test -f '$SYNC_PENDING'; then
+      cat '$SYNC_PENDING' >> '$DRAIN_LOG' && rm -f '$SYNC_PENDING'
+    fi" || die "同步切换记录未收束，需检查发布历史"
+}
+
+# Do not submit while the API is still starting or draining. The worker
+# reports the result of its first pass before sleeping for 15 minutes.
+provider_services() {
+  local svc
+  UP_SERVICES=""
+  for svc in $SERVICES; do
+    if [ "$FROZEN" = 1 ] && [ "$svc" = refinery ]; then continue; fi
+    UP_SERVICES="${UP_SERVICES:+$UP_SERVICES }$svc"
+  done
+}
+
+start_raw_worker() {
+  [ "$FROZEN" = 1 ] && [[ " $SERVICES " = *" refinery "* ]] || return 0
+  if [ "$drain_requested" = 1 ]; then
+    set_drain 0 || return 1
+    drain_requested=0
+  fi
+  begin_sync_activation
+  raw_start_requested=1
+  on_nas "set -eu
+    cd '$SRC'
+    started=\$(date +%s)
+    $DK compose -f $COMPOSE_BASE -f $COMPOSE_GATEWAY_OVERRIDE $PLAN_B_COMPOSE -p $PROJECT up -d --no-deps --no-build refinery
+    $DK exec kg-hub-refinery python -B deploy/nas/plan_b.py --sync-ready \"\$started\""
+}
+
+# Check every updated service, and absence or stopped status of every
+# deliberately retired job. A missing command/ID or duplicated container
+# cannot be accepted as evidence of a successful cutover.
+verify_service_policy() {
+  local tag="$1" states svc row state id image actual
+  [ "$PLAN_B" != off ] || return 0
+  image=$(on_nas "$DK image inspect -f '{{.Id}}' kg-hub-server:$tag") || return 1
+  [ -n "$image" ] || return 1
+  states=$(service_inventory) || return 1
+  for svc in $SERVICES $RETIRED; do
+    row=$(printf '%s\n' "$states" | awk -v s="$svc" '$1 == s {print $2, $3}')
+    state=${row%% *}
+    id=${row#* }
+    if [[ " $RETIRED " = *" $svc "* ]]; then
+      [ -n "$row" ] || continue
+      [[ "$id" =~ ^[0-9a-f]{12,64}$ && ( "$state" = exited || "$state" = created ) ]] || return 1
+      actual=$(on_nas "$DK inspect -f '{{.HostConfig.RestartPolicy.Name}}' $id") || return 1
+      [ "$actual" = no ] || return 1
+      continue
+    fi
+    [[ "$id" =~ ^[0-9a-f]{12,64}$ && "$state" = running ]] || return 1
+    actual=$(on_nas "$DK inspect -f '{{.Image}}' $id") || return 1
+    [ "$actual" = "$image" ] || return 1
+    if [ "$FROZEN" = 1 ] && [ "$svc" = refinery ]; then
+      actual=$(on_nas "$DK inspect -f '{{json .Config.Cmd}}' $id") || return 1
+      [ "$actual" = '["python","-m","tools.raw_sync"]' ] || return 1
+    fi
+  done
+}
+
+service_inventory() {
+  on_nas "$DK ps -a --filter 'label=com.docker.compose.project=$PROJECT' --format '{{.Label \"com.docker.compose.service\"}} {{.State}} {{.ID}}'"
+}
+
 # Preserve deliberately stopped background jobs on ordinary upgrades and
-# rollback. Missing services still follow the install plan. An explicit
-# KG_HUB_SERVICES list can opt stopped jobs back in.
+# rollback. Only initial installs and explicit off-mode service selection
+# can opt missing or stopped background jobs back in.
 plan_background_jobs() {
   local states svc state selected=""
   PRODUCERS=""
@@ -71,14 +342,18 @@ plan_background_jobs() {
     say "  [dry-run] 实际执行时按现有容器状态筛选后台任务"
     return 0
   fi
-  states=$(on_nas "$DK ps -a --filter 'label=com.docker.compose.project=$PROJECT' --format '{{.Label \"com.docker.compose.service\"}} {{.State}}'") || die "无法核实后台任务状态"
+  states=$(service_inventory) || die "无法核实后台任务状态"
+  if [ "$PLAN_B" != off ]; then
+    plan_b_jobs "$states"
+    return 0
+  fi
   for svc in $SERVICES; do
     case "$svc" in
-      ingester|refinery|journal_prune)
+      ingester|refinery|journal_prune|weekly_report)
         state=$(printf '%s\n' "$states" | awk -v s="$svc" '$1 == s {print $2}')
         case "$state" in
           running)
-            if [ "$svc" != journal_prune ]; then
+            if [ "$svc" = ingester ] || [ "$svc" = refinery ]; then
               PRODUCERS="${PRODUCERS:+$PRODUCERS }$svc"
             fi ;;
           exited|created)
@@ -86,7 +361,11 @@ plan_background_jobs() {
               say "  保持后台任务 $svc 停用"
               continue
             fi ;;
-          "") ;;  # not installed yet
+          "")
+            if [ -n "${PREV:-}" ] && [ -z "${KG_HUB_SERVICES:-}" ]; then
+              say "  保持缺失的后台任务 $svc 停用"
+              continue
+            fi ;;
           *) die "后台任务 $svc 状态不明确，停止发布" ;;
         esac ;;
     esac
@@ -99,15 +378,25 @@ plan_background_jobs() {
 restore_producers() {
   [ "$producers_stopped" = 1 ] && [ -n "$PRODUCERS" ] || return 0
   say "  恢复原本运行的生产者 $PRODUCERS"
-  on_nas "cd $SRC && $DK compose -f $COMPOSE_BASE -f $COMPOSE_GATEWAY_OVERRIDE -p $PROJECT start $PRODUCERS" \
+  on_nas "cd $SRC && $DK compose -f $COMPOSE_BASE -f $COMPOSE_GATEWAY_OVERRIDE $PLAN_B_COMPOSE -p $PROJECT start $PRODUCERS" \
     || say "  ⚠ 请核查生产者状态：$PRODUCERS"
   producers_stopped=0
 }
 
 stop_running_producers() {
+  if [ "$FROZEN" = 1 ]; then
+    # Once old producers have been retired, even a lost .env must not cause a
+    # later release to install them again. Never restore these IDs in EXIT.
+    on_nas "mkdir -p '$SRC/.release-history' && touch '$SRC/.release-history/plan-b-active'" \
+      || die "无法记录旧图调度已冻结"
+    [ -z "$DISABLE_IDS" ] || on_nas "$DK update --restart=no $DISABLE_IDS" \
+      || die "未能禁用后台作业重启"
+    [ -z "$STOP_IDS" ] || on_nas "$DK stop -t 30 $STOP_IDS" \
+      || die "未能停止旧后台作业，拒绝切换"
+  fi
   [ -n "$PRODUCERS" ] || return 0
   producers_stopped=1
-  on_nas "cd $SRC && $DK compose -f $COMPOSE_BASE -f $COMPOSE_GATEWAY_OVERRIDE -p $PROJECT stop -t 30 $PRODUCERS" \
+  on_nas "cd $SRC && $DK compose -f $COMPOSE_BASE -f $COMPOSE_GATEWAY_OVERRIDE $PLAN_B_COMPOSE -p $PROJECT stop -t 30 $PRODUCERS" \
     || die "未能停止生产者，发布中止"
 }
 
@@ -275,9 +564,9 @@ ensure_compose_gateway_route() {
     test \$(grep -c '^ANTHROPIC_BASE_URL=' .env || true) -le 1
     test \$(grep -c '^ANTHROPIC_MODEL=' .env || true) -le 1
     # 不落临时文件：compose config 的输出含 .env 里的机密，不该写到盘上。
-    base=\$($DK compose -f $COMPOSE_BASE -f $COMPOSE_GATEWAY_OVERRIDE -p $PROJECT config \
+    base=\$($DK compose -f $COMPOSE_BASE -f $COMPOSE_GATEWAY_OVERRIDE $PLAN_B_COMPOSE -p $PROJECT config \
       | sed -n 's/^ *ANTHROPIC_BASE_URL: *//p' | sort -u)
-    model=\$($DK compose -f $COMPOSE_BASE -f $COMPOSE_GATEWAY_OVERRIDE -p $PROJECT config \
+    model=\$($DK compose -f $COMPOSE_BASE -f $COMPOSE_GATEWAY_OVERRIDE $PLAN_B_COMPOSE -p $PROJECT config \
       | sed -n 's/^ *ANTHROPIC_MODEL: *//p' | sort -u)
     # sort -u：override 给三个服务各设一份。值一致时塌成一行；有哪个服务被单独
     # 改成别的值，这里就是两行，下面的等值判断当场挂 —— 比原写法更严。
@@ -305,9 +594,9 @@ ensure_compose_parses() {
     say "  [dry-run] 会跑 compose config -q，确认整套文件在停生产者前解析得通"
     return 0
   fi
-  # 同时传两个文件和同一个项目名 —— 必须和真正执行时的参数完全一致，
+  # 同时传所有生效文件和同一个项目名 —— 必须和真正执行时的参数完全一致，
   # 否则校验的是另一套东西（准则 28：比较的两端要取自同一来源）。
-  on_nas "cd '$SRC' && $DK compose -f $COMPOSE_BASE -f $COMPOSE_GATEWAY_OVERRIDE -p $PROJECT config -q" \
+  on_nas "cd '$SRC' && $DK compose -f $COMPOSE_BASE -f $COMPOSE_GATEWAY_OVERRIDE $PLAN_B_COMPOSE -p $PROJECT config -q" \
     || die "compose 解析失败（少变量或文件有误）；已在停生产者前中止，线上未受影响"
 }
 
@@ -406,16 +695,61 @@ rollback_to_previous_image() {
     die "$reason —— 但没有可回滚的上一版（首次发布）；新容器保持现状，需要人工介入"
   fi
   say "$reason —— 自动回到 ${PREV}"
+  if [ "$PLAN_B" != off ]; then
+    if [ "$sync_activating" = 1 ]; then
+      stop_first_sync || die "无法确认首次启用的原文同步已经停止，拒绝自动回滚"
+    elif [ "$RAW_SYNC" = 1 ] && [ "$raw_start_requested" = 1 ]; then
+      # Do not leave a failed candidate live while its provider rolls back.
+      producers_stopped=0
+      on_nas "cd '$SRC' && $DK compose -f $COMPOSE_BASE -f $COMPOSE_GATEWAY_OVERRIDE $PLAN_B_COMPOSE -p $PROJECT stop -t 30 refinery" \
+        || die "无法确认候选同步已退出，拒绝自动回滚"
+    fi
+    if [ "$PREV" = "$SHA" ]; then
+      die "本次只变更配置，镜像标签未变，无法用镜像回滚配置。按已核实的兼容配置恢复"
+    fi
+    require_compatible_image "$PREV"
+    SERVICES=$ROLLBACK_SERVICES
+  fi
+  provider_services
   # 这是刻意排在 compose 前面的：窗口变更和镜像切换是同一事务。
   restore_refinery_window_env || die "无法在镜像回滚前恢复旧 .env；停止自动回滚"
   on_nas "set -eu
     cd $SRC
     tmp=\$(mktemp '$SRC/.env.XXXXXX')
-    grep -v '^KG_HUB_IMAGE_TAG=' .env > \"\$tmp\" 2>/dev/null || true
+    grep -v '^KG_HUB_IMAGE_TAG=' .env > \"\$tmp\"
     printf 'KG_HUB_IMAGE_TAG=%s\\n' '$PREV' >> \"\$tmp\"
     chmod 600 \"\$tmp\"; mv -f \"\$tmp\" .env
-    $DK compose -f $COMPOSE_BASE -f $COMPOSE_GATEWAY_OVERRIDE -p $PROJECT up -d --no-deps --no-build $SERVICES" \
+    $DK compose -f $COMPOSE_BASE -f $COMPOSE_GATEWAY_OVERRIDE $PLAN_B_COMPOSE -p $PROJECT up -d --no-deps --no-build $UP_SERVICES" \
     || die "回滚也失败了；线上需要人工介入（旧镜像 kg-hub-server:$PREV 仍在盘上）"
+  if [ "$PLAN_B" != off ]; then
+    wait_for_release_health || die "回滚版本未能确认方案 B 状态"
+    start_raw_worker || die "回滚版本未能核实同步状态"
+    verify_service_policy "$PREV" || die "回滚未能恢复约定的服务状态"
+  fi
+}
+
+wait_for_release_health() {
+  local attempt
+  [ "${DRY_RUN:-0}" != 1 ] || return 0
+  for attempt in $(seq 1 30); do
+    if [ "$PLAN_B" = off ]; then
+      if on_nas "curl -fsS -m 5 '$HEALTH' >/dev/null 2>&1"; then return 0; fi
+    elif on_nas "curl -fsS -m 5 '$HEALTH'" | python3 -c '
+import json, sys
+try:
+    health = json.load(sys.stdin)
+    ok = (health["status"] == "ok" and health["plan_b"] == sys.argv[1]
+          and health["raw_sync"] is (sys.argv[2] == "1")
+          and health["background_frozen"] is (sys.argv[3] == "1"))
+except (KeyError, TypeError, ValueError):
+    ok = False
+sys.exit(0 if ok else 1)' "$PLAN_B" "$RAW_SYNC" "$FROZEN"; then
+      [ "$PLAN_B" = active ] || return 0
+      if on_nas "$DK exec kg-hub-server python -B deploy/nas/plan_b.py --archive-ready"; then return 0; fi
+    fi
+    sleep 2
+  done
+  return 1
 }
 
 # 让 kg-hub 在排空期间拒收**新的**写入，使「排空不掉就别发」这条闸的终点可达。
@@ -472,9 +806,12 @@ release_exit() {
     restore_refinery_window_env || say "  ⚠ 未能自动恢复 .env 备份"
   fi
   restore_producers 2>/dev/null || true
+  if [ "$sync_activating" = 1 ]; then
+    stop_first_sync || say "  ⚠ 请立即核查首次启用的同步是否已停"
+  fi
   # 解除排空态。它本身带截止时间兜底，但那是**兜底**不是正常路径：
   # 中止之后让写入方白等几分钟没有任何好处。
-  set_drain 0 >/dev/null 2>&1 || true
+  [ "$drain_requested" = 0 ] || set_drain 0 >/dev/null 2>&1 || true
   if [ "$lock_acquired" = 1 ]; then
     ssh "${SSH_OPTS[@]}" "$NAS" "rm -rf '$LOCK'" >/dev/null 2>&1 || true
   fi
@@ -535,6 +872,7 @@ recover_pending_refinery_window_transaction || die "无法恢复上一次未完�
 
 # Compose 解析的必填运行时配置必须先就绪；否则候选容器和回滚都会在生产者已停后
 # 被拒绝，反而破坏发布的恢复保证。
+load_service_policy
 ensure_compose_data_root
 ensure_compose_model_gateway_token
 ensure_compose_gateway_route
@@ -605,6 +943,15 @@ if [ "$mode" = rollback ]; then
   say "回滚到：$SHA"
 fi
 
+if [ "$PLAN_B" != off ]; then
+  require_compatible_image "$PREV"
+  if [ "$mode" = rollback ]; then
+    require_compatible_image "$SHA"
+  else
+    git -C "$REPO" cat-file -e "$SHA:deploy/nas/plan_b.py" || die "目标提交不支持方案 B"
+  fi
+fi
+
 # ---- 3. 源码：git archive → NAS（发布物严格等于那个 commit）---------------
 if [ "$mode" = release ]; then
   say "[1/6] git archive $SHA → $SRC"
@@ -659,7 +1006,14 @@ on_nas "mkdir -p '$DATA/breakers' && chmod 700 '$DATA/breakers'"
 # （journal_prune 首次发布就栽在这上面，2026-10-12）。
 on_nas "mkdir -p '$DATA/reports'"
 
-if [ "$mode" = release ]; then
+if [ "$PLAN_B" != off ] && [ "$PREV" = "$SHA" ]; then
+  say "[3/6] 同一提交切换配置，保留已核验的镜像及上一个标签"
+  on_nas "set -eu
+    live=\$($DK inspect -f '{{.Image}}' kg-hub-server)
+    tagged=\$($DK image inspect -f '{{.Id}}' kg-hub-server:$SHA)
+    test -n \"\$live\" && test \"\$live\" = \"\$tagged\"" \
+    || die "当前标签与实际服务不一致，拒绝配置切换"
+elif [ "$mode" = release ]; then
   say "[3/6] 构建 kg-hub-server:${SHA}（不动 latest）"
   on_nas "cd $SRC && $DK build -t kg-hub-server:$SHA -f deploy/nas/Dockerfile ." \
     || die "构建失败；线上未改动"
@@ -679,6 +1033,7 @@ fi
 # **别再按「每条约 3 分钟」估**：2026-09-20 实测最长一次成功入图 1091.8s，而光是
 # 等写锁最坏就要 1155s。预算改为从 utils/ingest_budget.py 派生（见下）。
 say "[4/6] 排空：停生产者，等在飞的抽取归零（等的是在飞，不是积压）"
+check_plan_b_candidate
 plan_background_jobs
 stop_running_producers
 # 排空预算与 refinery 的轮询上限、服务端的写锁上限同源（utils/ingest_budget.py）。
@@ -693,9 +1048,11 @@ say "  排空预算 ${DRAIN_BUDGET_S}s（服务端一次 ingest 的最坏用时�
 # 先让服务端拒收新写入，再开始等 —— 顺序反了的话，等的过程中还会有新条目进来，
 # 终点就可能永远到不了（T-0117）。
 if set_drain "$DRAIN_BUDGET_S"; then
+  drain_requested=1
   say "  已让 kg-hub 拒收新写入（外部写入方会在各自的下一轮重试，不丢）"
   drain_note "enter sha=${SHA} budget=${DRAIN_BUDGET_S}s"
 else
+  [ "$PLAN_B" = off ] || die "方案 B 发布必须成功进入排空态"
   say "  ⚠ 没能让 kg-hub 进入排空态；继续等，但外部写入方仍在推，可能等不到归零"
 fi
 drained=0
@@ -738,11 +1095,19 @@ import json,sys
 try: print(json.load(sys.stdin)["active_extractions"])
 except Exception: pass' 2>/dev/null || true)
   if [ -z "$n" ]; then
+    [ "$PLAN_B" = off ] || die "方案 B 发布无法确认在飞抽取数量"
     # 够到了，但没有这个字段 —— 线上确实还是旧版本。只能盲等一个路由超时（150s）+ 余量。
     say "  线上版本还没有 active_extractions，改为盲等 180s（下次发布起就精确了）"
     sleep 180; drained=1; break
   fi
   if [ "$n" = 0 ]; then
+    if [ "$PLAN_B" != off ]; then
+      printf '%s' "$body" | python3 -c '
+import json, sys
+h = json.load(sys.stdin)
+sys.exit(0 if h.get("draining") is True and h.get("drain_seconds_left", 0) > 0 else 1)' \
+        || die "排空窗口已失效，拒绝切换"
+    fi
     refused=$(printf '%s' "$body" | python3 -c '
 import json,sys
 try: print(json.load(sys.stdin).get("drain_refused", "?"))
@@ -761,19 +1126,22 @@ if [ "$drained" != 1 ]; then
   # 镜像已构建，但容器还没换，中止是干净的：过会儿重跑即可。
   restore_producers
   drain_note "abort waited=${waited}s budget=${DRAIN_BUDGET_S}s"
-  die "${DRAIN_BUDGET_S}s 没排空干净，已中止（生产者已恢复）"
+  die "${DRAIN_BUDGET_S}s 没排空干净，已中止。已冻结的任务保持停止"
 fi
 
 # ---- 5. 切标签 + 起容器 ----------------------------------------------------
 say "[5/6] 切到 $SHA 并启动 $SERVICES"
+provider_services
 if ! on_nas "set -eu
   cd $SRC
-  # .env 里同时记住上一次的标签：回滚不需要人去翻历史。
-  tmp=\$(mktemp '$SRC/.env.XXXXXX')
-  grep -v '^KG_HUB_IMAGE_TAG' .env > \"\$tmp\" 2>/dev/null || true
-  printf 'KG_HUB_IMAGE_TAG=%s\nKG_HUB_IMAGE_TAG_PREV=%s\n' '$SHA' '$PREV' >> \"\$tmp\"
-  chmod 600 \"\$tmp\"; mv -f \"\$tmp\" .env
-  $DK compose -f $COMPOSE_BASE -f $COMPOSE_GATEWAY_OVERRIDE -p $PROJECT up -d --no-deps --no-build $SERVICES"; then
+  # Keep the last distinct rollback target on a policy-only cutover.
+  if [ '$SHA' != '$PREV' ]; then
+    tmp=\$(mktemp '$SRC/.env.XXXXXX')
+    sed '/^KG_HUB_IMAGE_TAG=/d; /^KG_HUB_IMAGE_TAG_PREV=/d' .env > \"\$tmp\"
+    printf '\\nKG_HUB_IMAGE_TAG=%s\nKG_HUB_IMAGE_TAG_PREV=%s\n' '$SHA' '$PREV' >> \"\$tmp\"
+    chmod 600 \"\$tmp\"; mv -f \"\$tmp\" .env
+  fi
+  $DK compose -f $COMPOSE_BASE -f $COMPOSE_GATEWAY_OVERRIDE $PLAN_B_COMPOSE -p $PROJECT up -d --no-deps --no-build $UP_SERVICES"; then
   rollback_to_previous_image "候选容器启动失败"
   die "发布失败，已回到 $PREV"
 fi
@@ -794,13 +1162,16 @@ fi
 image_ok=${ok:-1}
 ok=0
 [ "$image_ok" = 0 ] && say "  镜像 ID 不符，跳过健康检查直接回滚"
-for _ in $(seq 1 30); do
-  [ "$image_ok" = 0 ] && break
-  if [ "${DRY_RUN:-0}" = 1 ]; then ok=1; break; fi
-  if on_nas "curl -fsS -m 5 '$HEALTH' >/dev/null 2>&1"; then ok=1; break; fi
-  sleep 2
-done
+if [ "$image_ok" != 0 ] && wait_for_release_health; then ok=1; fi
 
+if [ "$ok" = 1 ] && ! start_raw_worker; then
+  say "  原文同步首轮未通过验证"
+  ok=0
+fi
+if [ "$ok" = 1 ] && ! verify_service_policy "$SHA"; then
+  say "  服务镜像、运行命令或后台停用状态不符合目标"
+  ok=0
+fi
 if [ "$ok" != 1 ]; then
   rollback_to_previous_image "健康检查未通过"
   die "发布失败，已回到 $PREV"
@@ -808,12 +1179,17 @@ fi
 
 producers_stopped=0   # 上一步的 up -d 已经把它们带起来了
 discard_refinery_window_backup
+finish_sync_activation
 # 顺序要紧：prune 会改变「NAS 上有什么」，而漂移判决正是对这件事的结论。
 # 刷在前面的话，刚刷的那条判决在几秒后就被自己这一步弄过期了（准则 10）。
 prune_orphans
 refresh_drift_verdict
-say "✅ 发布完成：kg-hub-server:${SHA}（上一个 $PREV 仍在盘上，可 --rollback）"
-apply_image_retention
+if [ "$SHA" = "$PREV" ]; then
+  say "✅ 已验证 kg-hub-server:${SHA}，本次未改变回滚标签；镜像回滚不会恢复运行配置"
+else
+  say "✅ 发布完成：kg-hub-server:${SHA}（上一个 $PREV 仍在盘上，可 --rollback）"
+  apply_image_retention
+fi
 }
 
 # 发布成功后清旧镜像（2026-10-14）：nas_monitor 首次盘点 kg-hub-server 留着 138 个标签，

@@ -14,3 +14,10 @@ kuzu_db
 .env
 **/.env
 deploy/nas/.env
+# Release transaction backups, staging directories and activation evidence
+# live under the NAS source root. Never include them in a COPY . image.
+.env.*
+**/.env.*
+.release-*
+.release.*
+.rel-stage.*

@@ -1,0 +1,347 @@
+"""Exercise real release helpers against inert service and .env fixtures."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from deploy.nas.plan_b import check_archive, validate, wait_for_sync
+
+BASE = "kg_hub_server device_liveness watchdog"
+RAW = '["python","-m","tools.raw_sync"]'
+LEGACY = '["sh","-c","sleep 40; python -m kg_refinery"]'
+PRIOR = "a" * 12
+PLAN = """
+source deploy/nas/release.sh
+PREV=aaaaaaaaaaaa
+SHA=bbbbbbbbbbbb
+on_nas() { /bin/sh -c "$1"; }
+load_service_policy
+echo "policy $PLAN_B $RAW_SYNC $PRUNE_POLICY $FROZEN"
+on_nas() {
+    case "$1" in
+        *"plan-b-sync-enabled"*) [ "$PREVIOUSLY_ENABLED" = 0 ] ;;
+        *" --sync-ready "*) echo "start-verified-sync" ;;
+        *" ps -a "*) printf '%s\\n' "$STATES" ;;
+        *'.Config.Cmd'*) printf '%s\\n' "$CMD" ;;
+        *' update --restart=no '*' && '*' stop -t 30 '*) echo "disable-stop ${1##*30 }" ;;
+        *' update --restart=no '*) echo "disable ${1##*restart=no }" ;;
+        *' stop -t 30 '*) echo "stop ${1##*30 }" ;;
+        *' start '*) echo "start ${1##*start }" ;;
+        *'touch '*) echo freeze ;;
+        *'io.kg-hub.plan-b'*) [ "$COMPAT" = 1 ] ;;
+        *' up -d '*) echo "up ${1##*--no-build }" ;;
+        *'.HostConfig.RestartPolicy'*) echo "$RESTART" ;;
+        *'.Image}}'*|*'.Id}}'*) echo image ;;
+        *) echo "unexpected $1" >&2; exit 99 ;;
+    esac
+}
+plan_background_jobs
+echo "up-plan $SERVICES"
+echo "rollback-plan $ROLLBACK_SERVICES"
+case "$OP" in
+    abort) stop_running_producers; restore_producers; restore_producers ;;
+    revert)
+        if [ "$RAW_SYNC" = 1 ] && [[ " $ROLLBACK_SERVICES " != *" refinery "* ]]; then
+            sync_activating=1
+            STATES="refinery running 444444444444"
+        fi
+        drain_note() { :; }
+        wait_for_release_health() { :; }
+        restore_refinery_window_env() { :; }
+        verify_service_policy() { echo "verified $1"; }
+        rollback_to_previous_image failure ;;
+    verify) STATES=$AFTER; verify_service_policy "$PREV" ;;
+esac
+"""
+
+
+class ReleasePolicyTests(unittest.TestCase):
+    def plan(self, states="", policy="KG_HUB_PLAN_B=active", services="", *, mode="release",
+             op="abort", command=LEGACY, frozen=False, compat=True, fails=False, after="", restart="no",
+             previously_enabled=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / ".env").write_text(policy + "\n")
+            if frozen:
+                (path / ".release-history").mkdir()
+                (path / ".release-history/plan-b-active").touch()
+            proc = subprocess.run(["bash", "-c", PLAN], cwd=ROOT, capture_output=True,
+                                  text=True, env={"PATH": os.environ["PATH"], "STATES": states,
+                                  "KG_HUB_SERVICES": services, "KG_HUB_NAS_SRC": tmp,
+                                  "mode": mode, "OP": op, "CMD": command, "AFTER": after,
+                                  "COMPAT": str(int(compat)), "RESTART": restart,
+                                  "PREVIOUSLY_ENABLED": str(int(previously_enabled))})
+        self.assertEqual(proc.returncode != 0, fails, (proc.stdout, proc.stderr))
+        self.assertNotIn("unexpected", proc.stderr)
+        return proc.stdout.splitlines()
+
+    def test_off_existing_install_never_seeds_missing_or_stopped_jobs(self):
+        for states in ("", "weekly_report exited\nrefinery created", "weekly_report created"):
+            self.assertIn("up-plan " + BASE, self.plan(states, policy=""))
+
+    def test_off_checkpoint_keeps_foreground_and_report_only(self):
+        inventory = ("kg_hub_server running\nwatchdog running\ndevice_liveness running\n"
+                     "weekly_report running\ningester exited\nrefinery exited\njournal_prune exited\n"
+                     "kg-hub-templog running")
+        lines = self.plan(inventory, policy="")
+        self.assertEqual(lines, ["policy off 0 preserve 0", "up-plan " + BASE + " weekly_report",
+                                 "rollback-plan "])
+
+    def test_shadow_keeps_only_running_background_jobs(self):
+        lines = self.plan("ingester running 111111111111\nweekly_report exited 333333333333",
+                          policy="KG_HUB_PLAN_B=shadow", services=BASE + " ingester weekly_report refinery")
+        self.assertEqual(lines[1:], ["up-plan " + BASE + " ingester", "rollback-plan " + BASE + " ingester",
+                                    "stop ingester", "start ingester"])
+
+    def test_missing_stopped_and_explicitly_selected_jobs_stay_retired(self):
+        scope = BASE + " refinery ingester weekly_report journal_prune"
+        for states in ("", "ingester created 111111111111\nweekly_report exited 222222222222"):
+            for mode in ("release", "rollback"):
+                lines = self.plan(states, services=scope, mode=mode)
+                self.assertEqual(lines[1:4], ["up-plan " + BASE, "rollback-plan " + BASE, "freeze"])
+                self.assertFalse(any(l.startswith(("start ", "stop ")) for l in lines))
+        self.assertIn("disable 111111111111 222222222222", lines)
+
+    def test_retire_running_jobs_even_outside_explicit_selection(self):
+        lines = self.plan("ingester running 111111111111\nweekly_report running 333333333333\n"
+                          "refinery running 222222222222", services=BASE)
+        self.assertEqual(lines[3:], ["freeze", "disable 111111111111 222222222222 333333333333",
+                                    "stop 111111111111 222222222222 333333333333"])
+
+    def test_prune_is_preserved_until_explicitly_retired(self):
+        states = "journal_prune running 444444444444"
+        self.assertIn("up-plan " + BASE + " journal_prune", self.plan(states))
+        lines = self.plan(states, policy="KG_HUB_PLAN_B=active\nKG_HUB_PLAN_B_PRUNE=off")
+        self.assertEqual(lines[-2:], ["disable 444444444444", "stop 444444444444"])
+
+    def test_unknown_states_abort_before_any_stop_even_if_outside_scope(self):
+        for states in ("weekly_report paused 111111111111", "refinery running invalid",
+                       "ingester exited 111111111111\ningester running 222222222222"):
+            self.assertEqual(len(self.plan(states, services=BASE, fails=True)), 1)
+        self.plan(services=BASE + " falkordb", fails=True)
+
+    def test_mode_typos_and_lost_mode_fail_closed(self):
+        for policy in ("KG_HUB_PLAN_B=actve", "KG_HUB_PLAN_B=off\nKG_HUB_PLAN_B=active",
+                       "export KG_HUB_PLAN_B=active", "KG_HUB_RAW_SYNC=1"):
+            self.assertEqual(self.plan(policy=policy, fails=True), [])
+        self.plan(policy="", frozen=True, fails=True)
+        self.assertIn("up-plan " + BASE,
+                      self.plan("ingester running 111111111111", policy="KG_HUB_PLAN_B=shadow",
+                                mode="rollback", frozen=True))
+
+    def test_only_an_explicit_raw_sync_release_can_start_a_new_worker(self):
+        enabled = "KG_HUB_PLAN_B=active\nKG_HUB_RAW_SYNC=1"
+        for states in ("", "refinery exited 333333333333", "refinery running 333333333333"):
+            lines = self.plan(states, enabled, op="revert")
+            self.assertIn("up-plan " + BASE + " refinery", lines)
+            self.assertEqual(lines[-3:], ["disable-stop 444444444444", "up " + BASE, "verified " + PRIOR])
+            self.plan(states, enabled, mode="rollback", fails=True)
+        restored = self.plan("refinery running 333333333333", enabled, mode="rollback",
+                             command=RAW, op="revert")
+        self.assertEqual(restored[-3:], ["up " + BASE, "start-verified-sync", "verified " + PRIOR])
+        self.plan("refinery exited 333333333333", enabled, previously_enabled=True, fails=True)
+        self.plan("", enabled, previously_enabled=True, fails=True)
+
+    def test_interrupted_activation_cannot_retry_or_change_operator_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            original = "KG_HUB_PLAN_B=active\nKG_HUB_RAW_SYNC=1\nKG_HUB_RAW_TOKEN=fixture-secret\n"
+            settings = path / ".env"
+            settings.write_text(original)
+            (path / ".release-history").mkdir()
+
+            def run(step):
+                script = """
+                    source deploy/nas/release.sh
+                    PREV=aaaaaaaaaaaa SHA=bbbbbbbbbbbb
+                    on_nas() { /bin/sh -c "$1"; }
+                    load_service_policy
+                """
+                return subprocess.run(["bash", "-c", script + step], cwd=ROOT, capture_output=True,
+                                      text=True, env={"PATH": os.environ["PATH"], "KG_HUB_NAS_SRC": tmp})
+
+            self.assertEqual(run("begin_sync_activation").returncode, 0)
+            self.assertNotEqual(run("begin_sync_activation").returncode, 0)
+            self.assertEqual(settings.read_text(), original)
+            settings.write_text(original.replace("SYNC=1", "SYNC=0"))
+            self.assertEqual(run("finish_sync_activation").returncode, 0)
+            settings.write_text(original)
+            self.assertEqual(run("begin_sync_activation").returncode, 0)
+            log = (path / ".release-history/drain.log").read_text()
+            self.assertIn("RAW_SYNC=1", log)
+            self.assertNotIn("fixture-secret", log)
+
+    def test_incompatible_image_never_runs(self):
+        lines = self.plan(op="revert", compat=False, fails=True)
+        self.assertFalse(any(l.startswith("up ") for l in lines))
+
+    def test_live_verification_requires_matching_worker_and_stopped_legacy(self):
+        enabled = "KG_HUB_PLAN_B=active\nKG_HUB_RAW_SYNC=1"
+        after = "\n".join(f"{s} running {i:012x}" for i, s in enumerate((BASE + " refinery").split(), 1))
+        self.plan(policy=enabled, op="verify", command=RAW, after=after)
+        self.plan(policy=enabled, op="verify", command=LEGACY, after=after, fails=True)
+        self.plan(policy=enabled, op="verify", command=RAW, after=after+"\ningester running 111111111111",
+                  fails=True)
+        self.plan(policy=enabled, op="verify", command=RAW, after=after+"\ningester exited 111111111111",
+                  restart="always", fails=True)
+
+
+    def test_real_rollback_main_starts_worker_after_verified_provider_only(self):
+        # Keep all calls local. Source release.sh and replace only external IO.
+        script = r"""
+source deploy/nas/release.sh
+acquire_lock() { :; }
+recover_pending_refinery_window_transaction() { :; }
+prune_orphans() { :; }
+apply_image_retention() { :; }
+refresh_drift_verdict() { :; }
+drain_note() { :; }
+set_drain() { if [ "$1" = 0 ]; then echo undrain; fi; }
+sleep() { exit 94; }
+ssh() { printf '{"active_extractions":0,"draining":%s,"drain_seconds_left":100}' "$DRAIN"; }
+on_nas() {
+    case "$1" in
+        *"awk -F="*) echo "active 1 preserve" ;;
+        *" --before-active") echo before-active ;;
+        *" --archive-ready") echo canary-verified ;;
+        *'then echo frozen'*) echo frozen ;;
+        *' --sync-ready '*) echo synced ;;
+        *' up -d '*) echo "provider ${1##*--no-build }" ;;
+        *"grep '^KG_HUB_IMAGE_TAG_PREV="*) echo bbbbbbbbbbbb ;;
+        *"grep '^KG_HUB_IMAGE_TAG="*) echo aaaaaaaaaaaa ;;
+        *" ps -a "*) printf '%s\n' "kg_hub_server running 111111111111" \
+                       "watchdog running 222222222222" "device_liveness running 333333333333" \
+                       "refinery running 444444444444" "weekly_report exited 555555555555" ;;
+        *'.Config.Cmd'*) echo '["python","-m","tools.raw_sync"]' ;;
+        *'.HostConfig.RestartPolicy'*) echo no ;;
+        *'.Image}}'*|*'.Id}}'*) echo image ;;
+        *'curl -fsS -m 5'*) echo '{"status":"ok","plan_b":"active","raw_sync":true,"background_frozen":true}' ;;
+        *) : ;;
+    esac
+}
+main --rollback
+"""
+        for drain in ("true", "false"):
+            proc = subprocess.run(["bash", "-c", script], cwd=ROOT, capture_output=True, text=True,
+                                  timeout=10, env={"PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}",
+                                                   "DRAIN": drain, "PYTHONDONTWRITEBYTECODE": "1"})
+            if drain == "true":
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.splitlines(), ["before-active", "provider " + BASE, "canary-verified", "undrain", "synced"])
+            else:
+                self.assertIn("排空窗口已失效", proc.stderr)
+                self.assertNotIn("provider", proc.stdout)
+
+
+class PlanBConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.base = yaml.safe_load((ROOT / "docker-compose.yml").read_text())["services"]
+        self.active = yaml.safe_load((ROOT / "deploy/plan-b.override.yml").read_text())["services"]
+
+    def test_guard_protects_unqualified_base_and_retired_services(self):
+        for name in ("ingester", "weekly_report", "refinery"):
+            guard = self.base[name]["entrypoint"]
+            for mode in ("off", "shadow", "active", "invalid"):
+                result = subprocess.run([arg.replace("$$", "$") for arg in guard] + ["echo", "ran"],
+                                        env={"KG_HUB_PLAN_B": mode}, capture_output=True, text=True)
+                self.assertEqual(result.stdout == "ran\n", mode in ("off", "shadow"))
+        for name in ("ingester", "weekly_report"):
+            self.assertEqual(self.active[name]["restart"], "no")
+            self.assertEqual(self.active[name]["entrypoint"], ["/bin/false"])
+
+    def test_worker_credentials_and_volume_are_isolated(self):
+        raw = self.active["refinery"]
+        self.assertEqual(json.dumps(raw["command"], separators=(",", ":")), RAW)
+        self.assertEqual(raw["environment"]["KG_HUB_API_TOKEN"], "")
+        self.assertEqual(raw["environment"]["KG_HUB_RAW_STATE"], "/state")
+        self.assertIn("/raw-sync-state:/state", raw["volumes"][0])
+        self.assertIn("/raw-sync-state:/raw-sync-state:ro", self.active["watchdog"]["volumes"][0])
+        self.assertIn("/claude-mem:/data/claude-mem:ro", " ".join(self.base["refinery"]["volumes"]))
+        self.assertNotIn("refinery", yaml.safe_load(
+            (ROOT / "deploy/model-gateway-network.override.yml").read_text())["services"])
+
+    def test_optional_credentials_are_not_read_or_required_by_drift_check(self):
+        sys.path.insert(0, str(ROOT / "deploy/nas"))
+        import check_env_drift as drift
+        secrets = {v.partition("=")[0] for v in self.base["kg_hub_server"]["environment"]
+                   if v.startswith("KG_HUB_RAW_") and "_TOKEN=" in v}
+        self.assertEqual(len(secrets), 5)
+        self.assertEqual(drift.readable_keys(list(secrets)), [])
+        self.assertFalse(drift.REQUIRED_SECRET_KEYS & secrets)
+
+    def test_canary_checks_only_the_local_server_and_never_follows_redirects(self):
+        from unittest.mock import patch
+        for mode, before, code, body, ok in (
+            ("off", True, 200, b'{"status":"ok"}', False),
+            ("shadow", True, 200, b'{"status":"ok"}', True),
+            ("shadow", True, 302, b'{"status":"ok"}', False),
+            ("shadow", True, 503, b'{"status":"error"}', False),
+            ("shadow", False, 200, b'{"status":"ok"}', False),
+            ("active", True, 503, b'{}', True),
+            ("active", False, 200, b'{"status":"ok"}', True),
+            ("active", False, 200, b'{"status":"missing"}', False),
+        ):
+            with self.subTest(mode=mode, before=before, code=code), patch.dict(
+                os.environ, KG_HUB_PLAN_B=mode, KG_HUB_API_TOKEN="fixture"
+            ), patch("deploy.nas.plan_b.HTTPConnection") as connect:
+                conn = connect.return_value
+                response = conn.getresponse.return_value
+                response.status, response.read.return_value = code, body
+                if ok:
+                    check_archive(before)
+                else:
+                    with self.assertRaises(ValueError):
+                        check_archive(before)
+                if mode == "active" and before:
+                    connect.assert_not_called()
+                elif connect.called:
+                    connect.assert_called_once_with("127.0.0.1", 8080, timeout=6)
+                    conn.request.assert_called_once_with("GET", "/api/archive-probe",
+                                                         headers={"Authorization": "Bearer fixture"})
+                    conn.close.assert_called_once()
+        for service in ("watchdog", "kg_hub_server"):
+            self.assertEqual(self.active[service]["environment"]["KG_HUB_BACKGROUND_FROZEN"], "1")
+
+    def test_worker_acceptance_requires_a_new_successful_pass(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "status.json"
+            good = dict(component="raw_sync", status="ok", pending_id=None, updated_at_epoch=110)
+            path.write_text(json.dumps(good))
+            wait_for_sync(110, path)
+            for change in ({"status": "error"}, {"pending_id": 10}, {"updated_at_epoch": 109},
+                           {"status": "running"}, {"component": "other"}):
+                with self.subTest(change=change), patch("time.sleep"), patch(
+                        "time.monotonic", side_effect=[0, 1, 200]), self.assertRaises((ValueError, TimeoutError)):
+                    path.write_text(json.dumps({**good, **change}))
+                    wait_for_sync(110, path)
+
+    def test_release_secrets_are_outside_the_docker_build_context(self):
+        ignored = set((ROOT / ".dockerignore").read_text().splitlines())
+        self.assertTrue({".env", "**/.env.*", ".release-*", ".release.*", ".rel-stage.*"} <= ignored)
+
+    def test_resolved_config_rejects_shared_credentials(self):
+        server = {"KG_HUB_PLAN_B": "shadow", "KG_HUB_RAW_SYNC": "0", "KG_HUB_RAW_PROJECTS": "kg-hub",
+                  "KG_HUB_RAW_TOKEN": "write", "KG_HUB_RAW_READ_TOKEN": "read"}
+        server["KG_HUB_INGEST_BACKUP_PATH"] = "/backup/ingest-backup.jsonl"
+        mount = {"type": "bind", "source": "/data/ingest-backup", "target": "/backup"}
+        config = {"services": {"kg_hub_server": {"environment": server, "volumes": [mount]},
+                               "watchdog": {"environment": server}, "refinery": {}}}
+        validate(config, "shadow", "0", "preserve", "/data")
+        for key in ("KG_HUB_API_TOKEN", "KG_HUB_MODEL_GATEWAY_TOKEN", "KG_HUB_RAW_VPS_TOKEN"):
+            server[key] = "write"
+            with self.assertRaises(ValueError):
+                validate(config, "shadow", "0", "preserve", "/data")
+            del server[key]
+
+
+if __name__ == "__main__":
+    unittest.main()

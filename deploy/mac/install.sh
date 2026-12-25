@@ -106,6 +106,20 @@ done
 
 say() { printf '%s\n' "$*" >&2; }
 
+# Mac 配置独立于 NAS。只查模式，不执行 .env；在渲染、读 webhook 或重载前拦截。
+retired=$(python3 -B "$REPO/deploy/mac/plan_b.py" install-policy "$ENV_FILE") || exit 2
+is_retired() {
+  [ -n "$retired" ] && [[ " $retired " = *" $1 "* || "$1" = com.kg-hub.campaign-recovery.* ]]
+}
+if [ "$mode" = install ] && [ ${#labels[@]} -gt 0 ]; then
+  for requested in "${labels[@]}"; do
+    if is_retired "$requested"; then
+      say "  ✗ 方案 B 禁止安装停用的后台任务，本次未重载任何服务"
+      exit 2
+    fi
+  done
+fi
+
 # 机密：环境变量优先，其次 .env。两边都没有就让调用方自己判断怎么办。
 secret() {
   local name=$1 value
@@ -152,6 +166,16 @@ for template in "$AGENTS"/com.*.plist "$REPO"/deploy/mac/optional/com.*.plist; d
   fi
   installed="$TARGET/$label.plist"
 
+  if is_retired "$label"; then
+    if [ -e "$installed" ] || [ -L "$installed" ]; then
+      say "  ✗ ${label} 仍有本机定义，未卸载或重载，请独立核查加载状态"
+      rc=1
+    else
+      say "  - ${label} 已排除安装，加载状态另行核查"
+    fi
+    continue
+  fi
+
   if ! rendered=$(render "$template"); then rc=1; continue; fi
 
   if [ "$mode" = check ]; then
@@ -176,7 +200,11 @@ for template in "$AGENTS"/com.*.plist "$REPO"/deploy/mac/optional/com.*.plist; d
   # （XML 注释里出现 `--`），而 python 的 plistlib 当场拒绝（准则 27）。
   # launchd_label 本身就是一次 plistlib 解析，校验和取 Label 一次做完。
   # 位置不变：**先验再就位**，非法的那份不许 mv 进 ${installed}。
-  launchd_label "$tmp" >/dev/null || { say "  ✗ ${label}：渲染出的 plist 不合法"; rm -f "$tmp"; rc=1; continue; }
+  actual_label=$(launchd_label "$tmp") || { say "  ✗ ${label}：渲染出的 plist 不合法"; rm -f "$tmp"; rc=1; continue; }
+  if [ -n "$retired" ] && [ "$actual_label" != "$label" ]; then
+    say "  ✗ ${label} 模板名和实际 Label 不一致，拒绝重载"
+    rm -f "$tmp"; rc=1; continue
+  fi
   mv -f "$tmp" "$installed"
   # 重载走 fleet-ops 的公共实现：bootout 返回**不等于**作业已退干净，
   # 紧跟着 bootstrap 会失败且不重试，结果是旧的已卸、新的没装

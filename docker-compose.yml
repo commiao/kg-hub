@@ -14,8 +14,14 @@
 #   ${KG_HUB_DATA_ROOT}/falkordb  <- FalkorDB RDB+AOF (rsynced from Mac)
 #   ${KG_HUB_DATA_ROOT}/models    <- fastembed bge-small cache
 #
-# Secrets come from the explicitly selected deploy/nas/.env
-# (template: deploy/nas/.env.example); do not rely on an implicit root .env.
+# release.sh reads the NAS project's private .env (template deploy/nas/.env.example).
+# Without the active overlay even an explicitly named legacy producer must
+# fail closed in active mode. An older image need not know about Plan B.
+x-legacy-entrypoint: &legacy-entrypoint
+  - sh
+  - -ec
+  - 'case "$$KG_HUB_PLAN_B" in off|shadow) exec "$$@" ;; *) exit 78 ;; esac'
+  - legacy
 
 services:
   falkordb:
@@ -128,6 +134,14 @@ services:
       falkordb:
         condition: service_healthy
     environment:
+      - KG_HUB_PLAN_B=${KG_HUB_PLAN_B:-off}
+      - KG_HUB_RAW_PROJECTS=${KG_HUB_RAW_PROJECTS:-}
+      - KG_HUB_RAW_TOKEN=${KG_HUB_RAW_TOKEN:-}
+      - KG_HUB_RAW_READ_TOKEN=${KG_HUB_RAW_READ_TOKEN:-}
+      - KG_HUB_RAW_CANONICAL_TOKEN=${KG_HUB_RAW_CANONICAL_TOKEN:-}
+      - KG_HUB_RAW_TASK_TOKEN=${KG_HUB_RAW_TASK_TOKEN:-}
+      - KG_HUB_RAW_VPS_TOKEN=${KG_HUB_RAW_VPS_TOKEN:-}
+      - KG_HUB_RAW_SYNC=${KG_HUB_RAW_SYNC:-0}
       - KG_HUB_API_TOKEN=${KG_HUB_API_TOKEN}
       - KG_HUB_BIND_HOST=0.0.0.0
       - KG_HUB_BIND_PORT=8080
@@ -230,6 +244,8 @@ services:
     depends_on:
       - kg_hub_server
     environment:
+      - KG_HUB_PLAN_B=${KG_HUB_PLAN_B:-off}
+      - KG_HUB_RAW_SYNC=${KG_HUB_RAW_SYNC:-0}
       - KG_HUB_URL=http://kg_hub_server:8080   # internal compose network
       - KG_HUB_API_TOKEN=${KG_HUB_API_TOKEN}
       - KG_HUB_FEISHU_WEBHOOK=${KG_HUB_FEISHU_WEBHOOK}
@@ -290,7 +306,9 @@ services:
     depends_on:
       falkordb:
         condition: service_healthy
+    entrypoint: *legacy-entrypoint
     environment:
+      - KG_HUB_PLAN_B=${KG_HUB_PLAN_B:-off}
       - KG_HUB_FALKORDB_HOST=falkordb
       - KG_HUB_FALKORDB_PORT=6379
       - KG_HUB_FALKORDB_PASSWORD=${FALKORDB_PASSWORD}
@@ -340,7 +358,9 @@ services:
         max-buffer-size: "4m"
     depends_on:
       - kg_hub_server
+    entrypoint: *legacy-entrypoint
     environment:
+      - KG_HUB_PLAN_B=${KG_HUB_PLAN_B:-off}
       - KG_HUB_URL=http://kg_hub_server:8080
       - KG_HUB_API_TOKEN=${KG_HUB_API_TOKEN}
       - KG_HUB_REFINERY_DB=/data/claude-mem/claude-mem.db
@@ -447,7 +467,9 @@ services:
     depends_on:
       - falkordb
       - kg_hub_server
+    entrypoint: *legacy-entrypoint
     environment:
+      - KG_HUB_PLAN_B=${KG_HUB_PLAN_B:-off}
       - KG_HUB_URL=http://kg_hub_server:8080
       - KG_HUB_API_TOKEN=${KG_HUB_API_TOKEN}
       - KG_HUB_FALKORDB_HOST=falkordb

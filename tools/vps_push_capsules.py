@@ -11,11 +11,17 @@ Mac 退出 OpenClaw 数据面,只剩它自己的 claude-mem 摄入。
 日志:     ~/.kg-hub-push/push.log    (>5MB 轮转一次)
 配置:     KG_HUB_URL / KG_HUB_TOKEN, 取自环境或 ~/.openclaw/env.sh
 
-服务器响应处理:
+旧入口服务器响应处理:
   ok/skipped/in_progress → 记水印(幂等,下轮不再推)
   quarantined            → 记水印(格式门拦截,去「反馈待办」人工处理)
   409 previous_attempt_failed → 记 failed(不重试轰炸;删 NAS IngestedKey 后手工重推)
   网络/5xx               → 不记水印,下轮自动重试
+
+方案 B 只在 KG_HUB_PLAN_B=active 时启用。配置 KG_HUB_URL、专用
+KG_HUB_RAW_VPS_TOKEN 和指向独立文件的 KG_HUB_RAW_VPS_STATE。需预置
+{"version": 1, "after_epoch": 1234567890, "allow": ["capsules/CAPSULE-a.md"],
+ "receipts": {}}。after_epoch 是切换时的 UTC 秒，allow 是逐个核准的相对路径。
+只传切换后变更且有第一方出处的胶囊。未决项必须先对账，不调用旧接口。
 
 仅依赖 python3 标准库。
 """
@@ -29,6 +35,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -198,15 +205,167 @@ def poll_until_done(url: str, tok: str, sd: str, sid: str,
     return "timeout"
 
 
+def capsule_name(rel: str) -> str:
+    """Only capsule paths can be selected. No KB discovery in active mode."""
+    p = Path(rel)
+    if (not p.parts or p.parts[0] not in SEARCH_ROOTS or str(p) != rel
+            or ".." in p.parts or "\\" in rel or not rel.isprintable()
+            or not re.fullmatch(r"(?:CAPSULE-|capsule-).+\.md(?:\.gz)?", p.name)):
+        raise ValueError("invalid capsule path")
+    return "openclaw-capsule-" + capsule_stem(p.name)
+
+
+def firsthand_capsule(body: str) -> bool:
+    """Positive source check for the standalone VPS script. Ambiguous = hold."""
+    found = False
+    for line in body.splitlines():
+        if "来源" not in line and not re.search(r"(?i)^\s*[-*# ]*sources?\s*[:：*]", line):
+            continue
+        match = re.fullmatch(r"\s*(?:-\s*)?\*\*来源\*\*\s*:\s*(.+?)\s*", line)
+        if not match:
+            return False
+        ref = match[1].strip("`")
+        if (not re.fullmatch(r"(?:MEMORY\.md|(?:memory|sessions|logs|cron)/[\w./-]+)"
+                             r"(?:#L[0-9]+(?:-L?[0-9]+)?)?", ref)
+                or ".." in ref or re.search(
+                    r"公众号|文章|小红书|知乎|微博|B站|bilibili|reddit|推特|twitter|xhs|social-search",
+                    ref, re.I)):
+            return False
+        found = True
+    return found
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def post_raw(url, token, body, *, status=False):
+    route = "/api/raw/vps/status" if status else "/api/raw/vps"
+    req = urllib.request.Request(
+        url + route, method="POST", data=json.dumps(body, ensure_ascii=False).encode(),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    try:
+        response = opener.open(req, timeout=30)
+    except urllib.error.HTTPError as exc:
+        response = exc
+    with response:
+        return response.status, json.loads(response.read(65536))
+
+
+def save_raw(path, state):
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8",
+                                     delete=False) as out:
+        temp = Path(out.name)
+        json.dump(state, out, ensure_ascii=False)
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(temp, path)
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def raw_push() -> int:
+    url = os.environ["KG_HUB_URL"].strip().rstrip("/")
+    parsed = urllib.parse.urlsplit(url)
+    token = os.environ["KG_HUB_RAW_VPS_TOKEN"].strip()
+    path = Path(os.environ["KG_HUB_RAW_VPS_STATE"])
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None
+            or parsed.path or parsed.query or parsed.fragment or not re.fullmatch(r"[!-~]+", token)
+            or token in (os.getenv("KG_HUB_TOKEN"), os.getenv("KG_HUB_API_TOKEN"))
+            or not path.is_absolute() or path.is_symlink() or not path.is_file()
+            or (STATE_FILE.exists() and path.samefile(STATE_FILE))):
+        raise ValueError("raw VPS configuration")
+    state = json.loads(path.read_text(encoding="utf-8"))
+    allow, after, receipts = state["allow"], state["after_epoch"], state["receipts"]
+    if (state["version"] != 1 or type(after) is not int or after <= 0
+            or not isinstance(allow, list) or not allow or len(set(allow)) != len(allow)
+            or not isinstance(receipts, dict) or state.get("url", url) != url):
+        raise ValueError("invalid cutover ledger")
+    state["url"] = url
+    todo = {rel: capsule_name(rel) for rel in allow}
+    pending = state.get("pending")
+    if pending is not None:
+        # A changed, withdrawn or disabled capsule cannot silently replace an
+        # unconfirmed request. Restore and reconcile that exact version first.
+        rel = pending["rel"]
+        todo = {rel: todo[rel], **todo}
+    pushed = 0
+    for rel, name in todo.items():
+        source = CLAWD.resolve() / rel
+        if source.resolve() != source or not source.is_file():
+            raise ValueError("missing or linked capsule")
+        stamp = source.stat().st_mtime
+        if pending is None and stamp <= after:
+            continue
+        with source.open("rb") as f:
+            zipped = f.read(2) == b"\x1f\x8b"
+            f.seek(0)
+            data = (gzip.GzipFile(fileobj=f) if zipped else f).read(1024 * 1024 + 1)
+        text = data.decode("utf-8")
+        if len(data) < MIN_SIZE or len(text) > 256 * 1024 or not firsthand_capsule(text):
+            raise ValueError("unverified capsule")
+        sha = hashlib.sha256(data).hexdigest()
+        if pending is None and rel in receipts:
+            receipt = receipts[rel]
+            if not receipt["episode_uuid"] or receipt["status"] not in ("ok", "skipped"):
+                raise ValueError("invalid receipt")
+            if receipt["content_hash"] == sha:
+                continue
+        if pending is not None and pending["content_hash"] != sha:
+            raise ValueError("pending capsule changed")
+        if pending is None:
+            state["pending"] = dict(rel=rel, content_hash=sha,
+                                    reference_time=datetime.fromtimestamp(stamp, timezone.utc).isoformat())
+            save_raw(path, state)
+        body = dict(name=name, episode_body=text, source_description=f"openclaw-vps: {rel}",
+                    source_obs_id=rel, origin_tool="openclaw", origin_project="openclaw",
+                    reference_time=state["pending"]["reference_time"], sync=False)
+        code, result = post_raw(url, token, body, status=pending is not None)
+        if pending is not None and code == 404 and result.get("status") == "missing":
+            code, result = post_raw(url, token, body)
+        if (code != 200 or result.get("status") not in ("ok", "skipped")
+                or not isinstance(result.get("episode_uuid"), str) or not result["episode_uuid"].strip()
+                or result.get("content_hash") != sha):
+            log(f"[raw] unconfirmed HTTP {code}")
+            return 1
+        receipts[rel] = dict(status=result["status"], content_hash=sha, episode_uuid=result["episode_uuid"])
+        del state["pending"]
+        pending = None
+        save_raw(path, state)
+        pushed += 1
+        if pushed >= MAX_PER_RUN:
+            break
+    log(f"[raw] confirmed={pushed}")
+    return 0
+
+
 def main() -> int:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    lock = LOCK_FILE.open("w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        log("[lock] another run in progress; exiting")
-        return 0
+    with LOCK_FILE.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("[lock] another run in progress; exiting")
+            return 0
+        mode = os.getenv("KG_HUB_PLAN_B", "off").strip()
+        if mode == "active":
+            try:
+                return raw_push()
+            except Exception as exc:
+                log(f"[raw] stopped ({type(exc).__name__})")
+                return 1
+        if mode not in ("off", "shadow"):
+            log("[fatal] invalid KG_HUB_PLAN_B")
+            return 1
+        return legacy_push()
 
+
+def legacy_push() -> int:
     url, tok = load_env_config()
     if not url or not tok:
         log("[fatal] KG_HUB_URL/KG_HUB_TOKEN not configured (env or ~/.openclaw/env.sh)")

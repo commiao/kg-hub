@@ -97,7 +97,7 @@ from tools.search_terms import (  # noqa: E402
     ident_coverage, ident_fulltext_query, ident_units, ident_weights, literal_fulltext_query,
 )
 from tools.retrieval_aliases import query_aliases  # noqa: E402
-from utils import token_auth  # noqa: E402
+from utils import token_auth, plan_b  # noqa: E402
 from utils.batch_answer import batch_fallbacks_total  # noqa: E402
 from utils.extracted_ingest import (  # noqa: E402
     ExtractedEntity, ExtractedEdge, EXTRACTOR_MODEL_PATTERN, normalize_extraction,
@@ -195,11 +195,20 @@ async def get_graphiti():
     return _graphiti
 
 
+class ArchiveDriver(FalkorDriver):
+    """The upstream constructor otherwise schedules index DDL on the running loop."""
+
+    async def build_indices_and_constraints(self, delete_existing=False):
+        if delete_existing:
+            raise RuntimeError("schema changes are not supported on the archive driver")
+
+
 def get_status_driver():
     """Lightweight FalkorDB driver for status/queue reads that do not need embeddings."""
     global _status_driver
     if _status_driver is None:
-        _status_driver = FalkorDriver(
+        driver_type = FalkorDriver if plan_b.MODE == "off" else ArchiveDriver
+        _status_driver = driver_type(
             host=FALKORDB_HOST,
             port=FALKORDB_PORT,
             password=os.environ.get("KG_HUB_FALKORDB_PASSWORD") or None,
@@ -212,6 +221,10 @@ def get_status_driver():
 class BearerAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
+        if (plan_b.frozen() and request.method == "POST"
+                and path.rstrip("/") in plan_b.BLOCKED):
+            # Old VPS clients permanently advance their watermark for any 409.
+            return plan_b.error("automatic_graph_writes_disabled", 403)
         # Public, read-only, tailnet-only surfaces: health + the report portal /
         # dashboards. They render server-side (data baked in), so no client token
         # is needed; 17171 is bound to NAS loopback + tailscale, never public LAN.
@@ -224,15 +237,14 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
                 status_code=401,
             )
         token = header[len("Bearer "):].strip()
-        # 管理员 token:全权。用 compare_digest 而不是 `!=` —— 两把都不对的 token
-        # 不该因为"前几个字符碰巧对"而花掉不同的时间。
+        if path.startswith("/api/raw/"):
+            if not plan_b.authorize(path[len("/api/raw/"):], token, API_TOKEN):
+                return plan_b.error("forbidden_scope", 403)
+            return await call_next(request)
+        # Administrator access covers the legacy routes only.
         if hmac.compare_digest(token.encode("utf-8"), (API_TOKEN or "").encode("utf-8")):
             return await call_next(request)
-        # 可撤销的 scoped token(T-0052)。**边界说准**:它管的是 /api/* 这一面;
-        # 上面那条豁免让 / /portal /dashboard 整体免鉴权(含 12 条 POST),
-        # 2026-09-21 用户明确决定维持现状(单人内网)。所以这把 token 的保证是
-        # "经 /api/* 写不进去",不是"这个端口上写不进去"。mcp_server.py 只调
-        # /api/* 的六个读端点,所以一台只跑 MCP 的设备确实写不了。
+        # Revocable scopes cover /api/* only. See utils/token_auth.py.
         principal = token_auth.principal_for(token)
         if principal is None:
             return JSONResponse(
@@ -750,6 +762,24 @@ def _embed_model_name() -> str:
         return f"invalid: {exc}"
 
 
+async def raw_request(request: Request) -> JSONResponse:
+    return await plan_b.handle(request, IngestBody, get_status_driver, INGEST_BACKUP_PATH,
+                               drain_seconds_left, _extraction_started, _extraction_finished)
+
+
+async def archive_probe(request: Request) -> JSONResponse:
+    """Watchdog reads one private row without returning any identity or content."""
+    if plan_b.MODE == "off":
+        return plan_b.error("inactive", 409)
+    try:
+        docs = await plan_b.trusted(get_status_driver(), "kg-hub", INGEST_BACKUP_PATH, probe=True)
+        if not docs:
+            return plan_b.error("no_canonical_canary", 503)
+    except Exception:
+        return plan_b.error("probe_failed", 503)
+    return JSONResponse({"status": "ok"})
+
+
 async def health(request: Request) -> JSONResponse:
     left = drain_seconds_left()
     # envelope_repairs:模型结构化输出的外壳被就地修正过多少次(按形态)。
@@ -759,6 +789,9 @@ async def health(request: Request) -> JSONResponse:
     # 次数的话,它就是一个静默修补(本项目反复消灭的东西)。只有计数,没有内容。
     return JSONResponse({"status": "ok", "service": "kg_hub_server",
                          # 当前 /api/ingest 抽取方式（graphiti | single_pass），切换后发布方据此确认生效。
+                         "plan_b": plan_b.MODE,
+                         "background_frozen": plan_b.frozen(),
+                         "raw_sync": os.environ.get("KG_HUB_RAW_SYNC") == "1" and plan_b.MODE == "active",
                          "ingest_mode": INGEST_MODE,
                          # 本进程算向量用的模型（utils/embedding_profile）；换模型发布后据此确认生效。
                          # 与图里向量来源不一致的进程起不来（build_graphiti 里拦），所以这里不再查图。
@@ -3068,7 +3101,7 @@ async def _reconciliation_mailbox_loop() -> None:
             await _recover_interrupted_manual_resumes(store, journal)
             enqueue_manual_resume = None
             dispatch_manual_resume = None
-            if (MANUAL_RECONCILIATION_REPLAY_ENABLED
+            if (not plan_b.frozen() and MANUAL_RECONCILIATION_REPLAY_ENABLED
                     and GRAPHITI_STAGE_CONTINUATION_AVAILABLE):
                 async def enqueue_manual_resume(command, task, report):
                     return await _enqueue_manual_resume(
@@ -3717,6 +3750,11 @@ async def canonical_context(request: Request) -> JSONResponse:
     EXCERPT_CAP = 2000  # hook only excerpts ~400 chars; cap payload size
 
     driver = get_status_driver()
+    if plan_b.MODE == "active":
+        try:
+            return await plan_b.canonical(driver, kw, top_n, INGEST_BACKUP_PATH)
+        except Exception:
+            return plan_b.error("canonical_unavailable", 503)
     rows: list[dict] = []
     seen: set[str] = set()
 
@@ -4112,11 +4150,12 @@ async def episode_search(request: Request) -> JSONResponse:
     items = [{"name": r.get("name"), "source": r.get("source"), "uuid": r.get("uuid"),
               "score": r.get("score"), "content": r.get("content")} for r in rows]
     items = _tiered_rerank(items, lim)          # G5：type-weighted（enabled=false 时等价原样）
-    _log_delivery("episode_search", q, items)   # G6-lite
+    if plan_b.MODE != "active" and request.query_params.get("trial") != "1":
+        _log_delivery("episode_search", q, items)   # G6-lite
     # 检索即使用:episode 全文被交付 = 实打实的取用(MCP kg_episode_search)。bump=0 关闭。
     do_bump = (request.query_params.get("bump", "1") or "").lower() not in ("0", "false", "no", "")
     names = [it.get("name") for it in items if it.get("name")]
-    if do_bump and names:
+    if do_bump and names and request.query_params.get("trial") != "1":
         try:
             await driver.execute_query(
                 "MATCH (n:Episodic) WHERE n.name IN $names "
@@ -4680,7 +4719,11 @@ return '<a class="card'+(r.ready?'':' soon')+'" href="'+r.url+'"><div class=t>'+
 
 
 async def portal(request: Request) -> HTMLResponse:
-    return HTMLResponse(_PORTAL_HTML.replace("__DATA__", json.dumps(PORTAL_REPORTS, ensure_ascii=False)))
+    html = _PORTAL_HTML
+    if plan_b.frozen():
+        html = html.replace("<div class=grid", "<p>自动扩图与图谱周报已停用。"
+                            "历史看板保留。新增原文请在获授权的查询工具中核对。</p><div class=grid")
+    return HTMLResponse(html.replace("__DATA__", json.dumps(PORTAL_REPORTS, ensure_ascii=False)))
 
 
 async def portal_manifest(request: Request) -> JSONResponse:
@@ -5820,10 +5863,10 @@ async def knowledge_feedback(request: Request) -> JSONResponse:
         rc = int(rows[0].get("rc") or 1) if rows else 1
         # —— 自动处理判定 ——
         action = None
-        if (verdict in ("stale", "inaccurate") and not canonical and not ep_verified
+        if (not plan_b.frozen() and verdict in ("stale", "inaccurate") and not canonical and not ep_verified
                 and (repl_ok or rc >= 2)):
             action = "auto_retire"
-        elif verdict == "supplement" and repl_ok:
+        elif not plan_b.frozen() and verdict == "supplement" and repl_ok:
             action = "auto_noted"
         if action:
             if action == "auto_retire":
@@ -6594,6 +6637,8 @@ app = Starlette(
         Route("/api/knowledge_feedback", knowledge_feedback, methods=["POST"]),
         Route("/health", health, methods=["GET"]),
         Route("/api/model-readiness", model_readiness, methods=["GET"]),
+        Route("/api/archive-probe", archive_probe, methods=["GET"]),
+        *(Route("/api/raw/" + op, raw_request, methods=["POST"]) for op in plan_b.ENDPOINTS),
         Route("/api/ingest", ingest, methods=["POST"]),
         Route("/api/extraction/capabilities", extraction_capabilities, methods=["GET"]),
         Route("/api/extraction/repair/preview", extraction_repair_preview, methods=["POST"]),
@@ -6640,4 +6685,4 @@ if __name__ == "__main__":
 
     import uvicorn  # noqa: E402
 
-    uvicorn.run(app, host=HOST, port=PORT, log_level="info")
+    uvicorn.run(app, host=HOST, port=PORT, log_level="info", access_log=plan_b.MODE == "off")

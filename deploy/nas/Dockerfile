@@ -2,6 +2,10 @@
 # Build context MUST be the repo root (kg-hub/). See docker-compose.yml (context: ../..).
 FROM python:3.13-slim
 
+# Only images with the raw receipt API and the guarded refinery replacement
+# may be selected for Plan B, including during automatic rollback.
+LABEL io.kg-hub.plan-b="1"
+
 WORKDIR /app
 
 # libgomp1: required by onnxruntime/fastembed (OpenMP runtime) for local embeddings.
