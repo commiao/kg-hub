@@ -1,0 +1,48 @@
+# Applied after the gateway override in active mode and frozen shadow rollback.
+# Profiles keep background jobs out of an unqualified "compose up". The
+# release plan names only permitted jobs. Naming a legacy service directly
+# cannot bypass its guard, even with an older image.
+services:
+  kg_hub_server:
+    environment:
+      KG_HUB_BACKGROUND_FROZEN: "1"
+  ingester:
+    profiles: [retired]
+    restart: "no"
+    entrypoint: ["/bin/false"]
+  weekly_report:
+    profiles: [retired]
+    restart: "no"
+    entrypoint: ["/bin/false"]
+  journal_prune:
+    profiles: [preserve]
+    entrypoint: ["sh", "-ec", '[ "$$KG_HUB_PLAN_B_PRUNE" = preserve ] && exec "$$@"', "prune"]
+    environment:
+      KG_HUB_PLAN_B_PRUNE: ${KG_HUB_PLAN_B_PRUNE:-preserve}
+  watchdog:
+    environment:
+      KG_HUB_BACKGROUND_FROZEN: "1"
+      KG_HUB_RAW_STATE: /raw-sync-state
+    volumes:
+      - ${KG_HUB_DATA_ROOT:?set absolute kg-hub data root}/raw-sync-state:/raw-sync-state:ro
+  refinery:
+    profiles: [raw-sync]
+    entrypoint: ["sh", "-ec", '[ "$$KG_HUB_PLAN_B" = active ] && [ "$$KG_HUB_RAW_SYNC" = 1 ] && exec "$$@"', "raw-sync"]
+    command: ["python", "-m", "tools.raw_sync"]
+    # Compose merges maps by key and bind mounts by target. Override the
+    # broad bearer and /state, never share the old graph watermark.
+    environment:
+      KG_HUB_API_TOKEN: ""
+      KG_HUB_REFINERY_STATE: ""
+      KG_HUB_RAW_SYNC: ${KG_HUB_RAW_SYNC:-0}
+      KG_HUB_RAW_TOKEN: ${KG_HUB_RAW_TOKEN:-}
+      KG_HUB_RAW_PROJECTS: ${KG_HUB_RAW_PROJECTS:-}
+      KG_HUB_RAW_START_ID: ${KG_HUB_RAW_START_ID:-}
+      KG_HUB_RAW_STATE: /state
+    volumes:
+      - ${KG_HUB_DATA_ROOT:?set absolute kg-hub data root}/raw-sync-state:/state
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=32m,mode=1777

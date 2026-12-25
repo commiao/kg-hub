@@ -39,17 +39,26 @@ from check_source_drift import release_config  # noqa: E402 —— 不写第二�
 
 # —— 键的分类。这是这个检查的**唯一**判据来源，别在别处再写一份 ——
 # 含机密：值绝不出 NAS。
-SECRET_KEYS = frozenset({
+REQUIRED_SECRET_KEYS = frozenset({
     "FALKORDB_PASSWORD",
     "KG_HUB_API_TOKEN",
     "KG_HUB_MODEL_GATEWAY_TOKEN",
     "KG_HUB_FEISHU_WEBHOOK",      # URL 自带令牌，等同机密
 })
+# Raw credentials are optional, but even in off mode their values must never
+# be fetched, compared or printed by the Mac-side drift checker.
+SECRET_KEYS = REQUIRED_SECRET_KEYS | {
+    "KG_HUB_RAW_TOKEN", "KG_HUB_RAW_READ_TOKEN", "KG_HUB_RAW_CANONICAL_TOKEN",
+    "KG_HUB_RAW_TASK_TOKEN", "KG_HUB_RAW_VPS_TOKEN",
+}
 # 机器特定/发布状态：本来就只该活在 .env 里。
 MACHINE_KEYS = frozenset({
     "KG_HUB_DATA_ROOT",           # 这台 NAS 的盘布局
     "KG_HUB_IMAGE_TAG",           # release.sh 写的发布状态
     "KG_HUB_IMAGE_TAG_PREV",
+    # Release policy is checked on the NAS against Compose and live containers.
+    "KG_HUB_PLAN_B", "KG_HUB_RAW_SYNC", "KG_HUB_PLAN_B_PRUNE",
+    "KG_HUB_RAW_PROJECTS", "KG_HUB_RAW_START_ID",
 })
 
 SSH = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=25"]
@@ -103,7 +112,7 @@ def classify(keys: list[str], values: dict[str, str],
     fatal: list[str] = []
     warn: list[str] = []
     present = set(keys)
-    for key in sorted(SECRET_KEYS - present):
+    for key in sorted(REQUIRED_SECRET_KEYS - present):
         fatal.append(f"{key} —— 机密键不在 .env 里，服务起不来")
     for key in sorted(present - SECRET_KEYS - MACHINE_KEYS):
         value = values.get(key)

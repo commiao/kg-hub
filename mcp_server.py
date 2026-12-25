@@ -62,7 +62,7 @@ READONLY = os.environ.get("KG_HUB_MCP_READONLY", "0").strip().lower() in ("1", "
 
 def write_tool(fn):
     """只读模式下不注册；否则与 @mcp.tool() 等价。"""
-    return fn if READONLY else mcp.tool()(fn)
+    return fn if READONLY or os.getenv("KG_HUB_PLAN_B") == "active" else mcp.tool()(fn)
 
 # ---------- Client-side unreachable alert (L3 monitoring) ----------
 # If kg-hub is unreachable/timing out from where the MCP runs, proactively push a
@@ -219,6 +219,42 @@ async def kg_episode_search(query: str, num_results: int = 5) -> list[dict[str, 
     """
     data = await _http_get("/api/episode_search", q=query, num_results=int(num_results))
     return data.get("results", [])
+
+
+@mcp.tool()
+async def kg_episode_fetch(uuid: str, max_chars: int = 32000) -> dict[str, Any]:
+    """Open an active original by UUID from kg_episode_search. Check dates and units here."""
+    return await _http_get("/api/episode", uuid=str(uuidlib.UUID(uuid)),
+                           max_chars=max(1, min(max_chars, 64000)))
+
+
+RAW_READ_TOKEN = os.getenv("KG_HUB_RAW_READ_TOKEN", "").strip()
+
+
+async def _raw_read(op: str, **params):
+    if not RAW_READ_TOKEN:
+        raise RuntimeError("raw read permission is not configured")
+    async with httpx.AsyncClient(timeout=16, follow_redirects=False, trust_env=False) as client:
+        r = await client.post(f"{KG_HUB_URL}/api/raw/{op}", json=params,
+                              headers={"Authorization": "Bearer " + RAW_READ_TOKEN})
+        r.raise_for_status()
+        return r.json()
+
+
+if RAW_READ_TOKEN and os.getenv("KG_HUB_PLAN_B") == "active":
+    @mcp.tool()
+    async def kg_raw_search(project: str, query: str, num_results: int = 3,
+                            ranked: bool = False, context: str = "") -> list[dict[str, Any]]:
+        """First look up recent decisions and fixes by project and identifiers. Space means AND.
+        For natural-language queries set ranked=true and optionally supply already-known code
+        clues in context. Use kg_episode_search for pre-cutover history. Check units in originals."""
+        return (await _raw_read("search", project=project, q=query,
+                                num_results=num_results, ranked=ranked, context=context))["results"]
+
+    @mcp.tool()
+    async def kg_raw_fetch(project: str, uuid: str) -> dict[str, Any]:
+        """Open a kg_raw_search hit. Check the date, source, units and verification status."""
+        return (await _raw_read("episode", project=project, uuid=str(uuidlib.UUID(uuid))))["episode"]
 
 
 @write_tool

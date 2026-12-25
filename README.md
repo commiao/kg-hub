@@ -2,7 +2,7 @@
 
 > **维护者**：jingmiao@liblib.ai（Lovart）
 > **起始**：2026-05-14
-> **状态**：✅ 生产运行中（已迁至常开 NAS · 持续摄入 + 三层监控自治）
+> **运行方式**　NAS 服务与 Mac 客户端分开发布。[原文优先的切换与回退手册](docs/plan-b.md) 说明可选模式、来源边界与验收。实际采集状态以最新回执为准。
 > **父项目**：claude-mem（`/Users/mac/work-ai/claude-mem`）
 
 > ℹ️ **历史说明**：早期为绕过 FalkorDB 混合检索吞吐问题用过 `add_episode(skip_extraction=True)`

@@ -1239,6 +1239,9 @@ def select_backlog_batch(pending_ids: list[int], backoff: dict[int, list[int]],
 
 
 async def main() -> int:
+    if (os.environ.get("KG_HUB_PLAN_B", "off") not in ("off", "shadow")
+            or os.getenv("KG_HUB_BACKGROUND_FROZEN") == "1"):
+        return 78
     log.info("kg-refinery Level-1 启动 url=%s db=%s interval=%ss backlog=%s",
              KG_HUB_URL, DB_PATH, INTERVAL, BACKLOG_ENABLED)
     # 主循环的 status 只在一轮处理结束后才落盘；另起任务避免长 poll 批次把它

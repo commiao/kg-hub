@@ -136,6 +136,9 @@ def tick(now: datetime, status_path: Path, cmd: list[str], *, stop: _Stop,
 
 
 def main() -> int:
+    if (os.environ.get("KG_HUB_PLAN_B", "off") not in ("off", "shadow")
+            or os.getenv("KG_HUB_BACKGROUND_FROZEN") == "1"):
+        return 78
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     at = os.environ.get("KG_HUB_REPORT_AT", "09:00")
     weekday = int(os.environ.get("KG_HUB_REPORT_WEEKDAY", "6"))

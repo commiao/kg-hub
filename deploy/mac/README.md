@@ -1,10 +1,7 @@
 # Mac 本机服务定义
 
-这台 Mac 上由本仓库管的 7 个默认 launchd 服务。**这里是唯一真源**，机器上
-`~/Library/LaunchAgents/` 里的那份是渲染出来的副本。
-
-其中 6 个姓 `com.kg-hub.*`，还有一个是 `com.claude-mem.worker`——它不姓 kg-hub，
-但同样归这里管，理由见下表那一行。
+本仓库管理 8 个默认和 2 个可选的 launchd 模板。方案 B 启用后默认安装 6 个。
+机器上 `~/Library/LaunchAgents/` 里的定义由模板渲染。
 
 ## 为什么存在
 
@@ -67,27 +64,40 @@
 抢先——这没关系，有人拉起就行。**launchd 的价值在 hook 够不着的地方：没有任何
 会话在跑的时候。** 那正是上面那 10 小时的缺口。
 
-## 用法
+## 方案 B 的安装保护与只读预演
 
-```
-deploy/mac/install.sh          # 渲染并安装全部（会重载服务）
-deploy/mac/install.sh --check  # 只比对不改动 —— 发现有人手改了 plist
-deploy/mac/install.sh com.kg-hub.capsule-watch   # 只装指定的
+Mac 单独读取本机环境或约定工作树的 `.env` 文件中的 `KG_HUB_PLAN_B`。
+可用 `KG_HUB_ENV_FILE` 指定本机配置。文件内只接受单行 `KG_HUB_PLAN_B=active`、
+`KG_HUB_PLAN_B=off` 或 `KG_HUB_PLAN_B=shadow`。重复、非法或两处冲突会在重载前中止。
+NAS 上的设置不会自动同步到 Mac。
+
+- 未配置、`off` 或 `shadow` 维持原安装范围。已停用任务不应通过改回默认配置重新安装。
+- `active` 全量安装不渲染或重载 `capsule-watch` 和 `triage-digest`。点名安装任一停用任务
+  或恢复旧战役的作业会拒绝整次请求。原有定义仍在时会报差异，安装器不会删除或卸载。
+- 继续保留 `feedback-digest`、采集和探针。可选的 `capture-next` 与
+  `claude-mem-dual-ingest` 仍需显式选择。暂停中的战役保持冻结。
+
+以下命令只读预演 `active` 目标。使用同一设备和用户域已有的加载清单，首行是
+`PID Status Label`，后续每行包含这三列。可用 `--installed-dir` 指向受控快照，
+默认比对当前用户的 LaunchAgents。工具不调用系统作业管理器，不打印参数、凭据或无关任务。
+
+```sh
+python3 -B deploy/mac/plan_b.py audit --loaded-list "$PRIVATE_LOADED_LIST"
 ```
 
-**改调度的正确姿势**：改 `agents/` 里的模板 → 走分支 → 合主干 → 跑 `install.sh`。
-不要直接改 `~/Library/LaunchAgents/`——那样 `--check` 会报不一致，而且改动会在
-下次安装时被覆盖掉。
+退出码 0 表示清单与模板的保留、停用和可选范围一致。1 表示有差异、仍见战役恢复作业
+或缺少加载清单，2 表示输入无效或读取失败。按标签核对只能证明快照里的登记状态，
+还需核实采样时间、设备、实际命令和采集健康。外部自动化与战役租约单独核查。
 
-**改脚本（`tools/*.py`、`tools/*.sh`）则要先发布**，否则改了不生效：
+## 发布和安装范围
 
-```
-# fleet-ops/bin/mac-release.py —— 从主干 commit 落一份不可变产物，原子切 current
-python3 ~/work-ai/fleet-ops/bin/mac-release.py kg-hub \
-    --repo ~/work-ai/kg-hub
-python3 ~/work-ai/fleet-ops/bin/mac-release.py kg-hub \
-    --repo ~/work-ai/kg-hub --check    # current 对应哪个 commit
-```
+`kg-hub-mac` 的正式批次负责客户端、锁定的评测组合、项目技能和共享快照。
+切换客户端指针不会替换已安装的 plist 或卸载已加载的作业。调整 LaunchAgents
+需要独立的受控变更和设备回执。变更前保留私有备份，变更后重新比对模板、安装文件和
+加载清单，核对采集与反馈仍正常。回退客户端时保持已停任务冻结。
+
+`deploy/mac/install.sh --check` 仅核对文件。经授权安装时，`deploy/mac/install.sh`
+会渲染并重载默认范围，带标签参数时仅处理指定模板。不要用全量安装来停作业。
 
 ### 让本机的 kg_hub MCP 用上新代码
 
@@ -98,7 +108,7 @@ Qoder IDE 另有自己拉起的一份 muxcp，归 Qoder 管，不在这里。
 
 改了 `mcp_server.py`（或它导入的模块）要三步才生效：
 
-1. **发布**：用上面的 `mac-release.py kg-hub --repo ~/work-ai/kg-hub --ref <main 上的 sha>`。只重启不发布没用，跑的是 `current/`。
+1. **发布**。经 `kg-hub-mac` 独立批次发布并核验 `current/` 指向的客户端。
 2. **整体重启共享 muxcp**：`launchctl kickstart -k gui/$(id -u)/com.local.muxcp-shared`。
    muxcp 的子进程死了不会被单独拉起（只会报 transport closed），只能整体重启。
    **这会让本机所有会话的 muxcp 工具短暂断开**，playwright 的浏览器状态也会丢 —— 先问用户。

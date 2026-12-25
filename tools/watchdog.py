@@ -420,25 +420,81 @@ def apply_vector_index_check(stats: dict, cfg: dict, anomalies: dict, details: d
     details["vector_index_dirty:clear"] = f"边向量索引墓碑比例回落到 {ratio}({counts}),多为已重建"
 
 
+def active_archive() -> bool:
+    return os.environ.get("KG_HUB_PLAN_B", "off").strip() == "active"
+
+
+def apply_raw_sync(previous, anomalies, details, counters, current):
+    """One lag sample per *completed sync round*, never per watchdog poll."""
+    health, lag = "raw_sync_unhealthy", "raw_sync_lag"
+    stale = "raw_source_quiet"
+    anomalies[health] = anomalies[lag] = anomalies[stale] = False
+    if not active_archive() or os.environ.get("KG_HUB_RAW_SYNC") != "1":
+        details[health + ":clear"] = details[lag + ":clear"] = details[stale + ":clear"] = "原文同步已按配置停用"
+        return
+    current["raw_sync_sample"] = counters.get("raw_sync_sample", 0)
+    current["raw_sync_lag_rounds"] = counters.get("raw_sync_lag_rounds", 0)
+    anomalies[lag] = bool(previous.get(lag))
+    anomalies[stale] = bool(previous.get(stale))
+    try:
+        path = Path(os.environ["KG_HUB_RAW_STATE"]) / "status.json"
+        status = json.loads(path.read_text(encoding="utf-8"))
+        epoch, interval = status["updated_at_epoch"], status["interval_sec"]
+        last, high = status["last_id"], status["source_max_id"]
+        if (status.get("component") != "raw_sync"
+                or any(type(n) is not int for n in (epoch, interval, last, high))
+                or not 0 <= last <= high or not 0 < interval <= 3600
+                or not 0 <= time.time() - epoch <= 2 * interval + 60
+                or epoch < current["raw_sync_sample"]):
+            raise ValueError
+        if status["status"] == "running":
+            # A retry has started. Wait for its final outcome before clearing.
+            anomalies[health] = bool(previous.get(health))
+            return
+        if status["status"] != "ok" or status.get("pending_id") is not None or status.get("error"):
+            raise ValueError
+    except (KeyError, OSError, TypeError, ValueError):
+        anomalies[health] = True
+        details[health] = "原文同步失败或状态过期，请核对只读副本、同步进程与未确认回执"
+        return
+    try:
+        event = datetime.fromisoformat(status["source_event_at"].replace("Z", "+00:00"))
+        anomalies[stale] = event.tzinfo is None or not 0 <= time.time() - event.timestamp() <= 7 * 86400
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        anomalies[stale] = True
+    details[stale] = "观测源时间不可核实或已逾 7 天无新观测。请核对上游是否停用或空闲，勿自动重放。"
+    if epoch != current["raw_sync_sample"]:
+        current["raw_sync_sample"] = epoch
+        current["raw_sync_lag_rounds"] = current["raw_sync_lag_rounds"] + 1 if high > last else 0
+    anomalies[lag] = current["raw_sync_lag_rounds"] >= 2
+    details[lag] = f"原文同步连续两轮未追平，已处理 ID {last}，副本最新 ID {high}"
+    details[lag + ":clear"] = "原文同步已追平只读副本"
+    details[health + ":clear"] = "原文同步已完成一轮，状态和回执正常"
+
+
 def check_search_probe() -> tuple[str, float, str]:
-    """Timed probe of /api/search — exercises the FalkorDB query path.
+    """Time one verified raw document in active mode, legacy search otherwise.
 
     Returns (status, latency_sec, message); status in {ok, slow, error, skip}.
     Detects FalkorDB unreachable (error) or CPU-pegged / runaway queries (slow).
     """
+    raw = active_archive()
     if not KG_HUB_TOKEN:
-        return "skip", 0.0, "no token"
+        return ("error" if raw else "skip"), 0.0, "no token"
     try:
         t0 = time.monotonic()
+        route = "/api/archive-probe" if raw else "/api/search"
         r = httpx.get(
-            f"{KG_HUB_URL}/api/search",
-            params={"q": "__watchdog_probe__", "num_results": 1},
+            KG_HUB_URL.rstrip("/") + route,
+            params=None if raw else {"q": "__watchdog_probe__", "num_results": 1},
             headers={"Authorization": f"Bearer {KG_HUB_TOKEN}"},
-            timeout=20.0,
+            timeout=20.0, follow_redirects=False, trust_env=False,
         )
         dt = time.monotonic() - t0
         if r.status_code != 200:
-            return "error", dt, f"HTTP {r.status_code}: {r.text[:150]}"
+            return "error", dt, f"{route} HTTP {r.status_code}"
+        if raw and r.json().get("status") != "ok":
+            return "error", dt, "archive probe failed"
         if dt > SLOW_SECONDS:
             return "slow", dt, f"search took {dt:.1f}s (> {SLOW_SECONDS:.0f}s)"
         return "ok", dt, f"{dt:.2f}s"
@@ -929,6 +985,10 @@ def apply_search_probe(pstatus: str, plat: float, pmsg: str, prev_anomalies: dic
     if prev_anomalies.get("falkordb_slow") or streak >= SLOW_CONSECUTIVE_ROUNDS:
         new_anomalies["falkordb_slow"] = True
         # 探针测的是 server 全链路(向量化 + 检索 + 合并),不只是 FalkorDB。
+        if active_archive():
+            details["falkordb_slow"] = (
+                f"原文回读连续 {streak} 轮超过 {SLOW_SECONDS:.0f}s，本轮 {plat:.1f}s")
+            return
         details["falkordb_slow"] = (
             f"kg-hub 搜索变慢：连续 {streak} 轮超过 {SLOW_SECONDS:.0f}s"
             f"（本轮 {plat:.1f}s，平时约 2.5s）—— 常见原因是 FalkorDB 正在大批量写入；"
@@ -1023,7 +1083,12 @@ def main() -> int:
     # 歇工线 ≥58、本文件的温度告警线 ≥59，中间一度的盲区正好卡住 —— 积压 7509 条
     # **六天一条没动，零告警**。温度只是代理指标，停工才是后果，所以对后果报警。
     # 判决由服务端算好（topology.refinery_halt），这里只负责报。
-    halt = check_refinery_halt()
+    active = active_archive()
+    apply_raw_sync(prev_anomalies, new_anomalies, details, prev_counters, new_counters)
+    frozen = active or os.getenv("KG_HUB_BACKGROUND_FROZEN") == "1"
+    halt = check_refinery_halt() if not frozen else {}
+    if frozen:
+        details["refinery_stalled:clear"] = "旧抽取任务已按配置停用，原文同步另行监控"
     if halt and halt.get("halted"):
         gates = "、".join(halt.get("gates") or []) or "未知原因"
         backlog = halt.get("backlog_remaining")
@@ -1060,7 +1125,14 @@ def main() -> int:
     # 2. queue stats (only meaningful if server alive)
     stats = None
     qmsg = "server down"
-    if alive:
+    # Unlike a failed read, an intentionally deferred scan carries forward
+    # the last evidence without changing any unknown streak or firing CLEAR.
+    now = int(time.time())
+    scanned = prev_counters.get("queue_checked_at", 0)
+    due = not active or not scanned or not 0 <= now - scanned < 3600
+    if active:
+        new_counters["queue_checked_at"] = now if alive and due else scanned
+    if alive and due:
         stats, qmsg = check_queue()
         if not stats:
             # 原先丢弃这条原因,事后只能翻 server 访问日志反推是超时。
@@ -1163,7 +1235,15 @@ def main() -> int:
     # capsule_stale 的"字段缺失"分支可能刚记了一轮,不能被覆盖掉。
     # 取不到数(server_down / check_queue 异常)= 本轮**全部不可判** → 沿用上一轮,
     # 而不是落回 False 发假 CLEAR。
-    if stats:
+    if active:
+        new_anomalies["queue_stats_unavailable"] = (
+            not stats if alive and due else bool(prev_anomalies.get("queue_stats_unavailable")))
+        details["queue_stats_unavailable"] = "每小时队列核对失败，保留上次判定"
+    if active and not stats:
+        for _kind, _what in STATS_ANOMALY_KINDS:
+            new_counters[f"{_kind}_unknown"] = prev_counters.get(f"{_kind}_unknown", 0)
+            new_anomalies[_kind] = bool(prev_anomalies.get(_kind, False))
+    elif stats:
         for _kind, _what in STATS_ANOMALY_KINDS:
             new_counters.setdefault(f"{_kind}_unknown", 0)
     else:
@@ -1219,7 +1299,7 @@ def main() -> int:
         "codex_hook_alerted": state.get("codex_hook_alerted", []),
         "counters": new_counters,
         "last_run": now_iso(),
-        "last_stats": stats,
+        "last_stats": state.get("last_stats") if active and not stats else stats,
     })
 
     # short summary on stdout (visible in plist log)
