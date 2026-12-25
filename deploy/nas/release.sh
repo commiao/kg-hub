@@ -232,7 +232,7 @@ plan_b_jobs() {
   done
   SERVICES=$selected
   ROLLBACK_SERVICES=$rollback
-  say "  候选 $SERVICES；回滚 $ROLLBACK_SERVICES"
+  say "  候选 ${SERVICES}，回滚 ${ROLLBACK_SERVICES}"
 }
 
 # A first enablement is different from a restart. If interrupted, leave a
