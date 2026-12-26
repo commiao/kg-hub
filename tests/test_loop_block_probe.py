@@ -1,10 +1,12 @@
 """Loop stalls must be charged to the call site that blocked, and only to it."""
 import asyncio
 import pathlib
+import selectors
 import subprocess
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from utils.loop_block_probe import LoopBlockProbe, SAMPLE
@@ -60,6 +62,27 @@ class LoopBlockProbeTests(unittest.IsolatedAsyncioTestCase):
         probe = await self._probe()
         await asyncio.sleep(0.6)
         self.assertEqual(probe.snapshot(), (0.0, 0, []))
+
+    def test_overdue_selector_wait_depends_on_who_called_it(self):
+        # Model the same late heartbeat in the loop's normal poll and a
+        # synchronous selector wait inside application code.
+        def frame(fn, caller=None):
+            return SimpleNamespace(f_code=fn.__code__, f_lineno=fn.__code__.co_firstlineno,
+                                   f_globals=fn.__globals__, f_back=caller)
+
+        idle = frame(selectors.DefaultSelector.select, frame(asyncio.BaseEventLoop._run_once))
+        busy = frame(selectors.DefaultSelector.select, frame(_blocking_helper, idle.f_back))
+        probe = LoopBlockProbe(threshold=0.1, report_seconds=3600)
+        probe._loop_thread = threading.get_ident()
+        probe._last_tick = 0
+        with patch.object(probe._stop, "wait", side_effect=[False, False, True]), \
+                patch("utils.loop_block_probe.time.monotonic", return_value=1), \
+                patch("utils.loop_block_probe.sys._current_frames", side_effect=[
+                    {probe._loop_thread: idle}, {probe._loop_thread: busy}]):
+            probe._watch()
+        stalled, stalls, top = probe.snapshot()
+        self.assertEqual((stalled, stalls, len(top)), (SAMPLE, 1, 1))
+        self.assertIn("_blocking_helper", top[0][0])
 
     async def test_library_leaf_keeps_our_caller(self):
         probe = await self._probe()

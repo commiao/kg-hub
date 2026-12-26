@@ -2,8 +2,8 @@
 
 A heartbeat task ticks on the loop; a watcher thread samples the loop thread's
 stack whenever the heartbeat is late. Samples are summed per call site and
-logged as ``[loop:block]`` every report window. Sampling only happens while the
-loop is stalled, so an idle loop (sitting in the selector) is never charged.
+logged as ``[loop:block]`` every report window. A late heartbeat can also
+occur during the loop's own selector wait, which is excluded from accounting.
 """
 from __future__ import annotations
 
@@ -29,6 +29,15 @@ _LIBRARY_MARKERS = ("site-packages", "dist-packages", f"{os.sep}lib{os.sep}pytho
 def _site(frame) -> str:
     code = frame.f_code
     return f"{os.path.basename(code.co_filename)}:{frame.f_lineno}:{code.co_name}"
+
+
+def _idle_poll(frame) -> bool:
+    # A subprocess or application callback can also block in select().
+    # Only ignore the selector called directly by asyncio's polling loop.
+    return (frame.f_code.co_name == "select"
+            and frame.f_globals.get("__name__") == "selectors"
+            and frame.f_back is not None
+            and frame.f_back.f_code is asyncio.BaseEventLoop._run_once.__code__)
 
 
 def stack_key(frame) -> str:
@@ -74,14 +83,15 @@ class LoopBlockProbe:
         window_started = time.monotonic()
         while not self._stop.wait(SAMPLE):
             now = time.monotonic()
+            frame = None
             if now - self._last_tick > self.threshold:
                 frame = sys._current_frames().get(self._loop_thread)
-                if frame is not None:
-                    with self._lock:
-                        self.sites[stack_key(frame)] += SAMPLE
-                        self.stalled += SAMPLE
-                        if not in_stall:
-                            self.stalls += 1
+            if frame is not None and not _idle_poll(frame):
+                with self._lock:
+                    self.sites[stack_key(frame)] += SAMPLE
+                    self.stalled += SAMPLE
+                    if not in_stall:
+                        self.stalls += 1
                 in_stall = True
             else:
                 in_stall = False
