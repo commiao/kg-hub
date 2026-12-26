@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import importlib.util
 import re
+import subprocess
 import sys
 import time
 import types
@@ -154,11 +155,34 @@ class ReleaseScriptOrderTests(unittest.TestCase):
         self.assertLess(enter, loop, "进入排空态排在等待循环之后")
 
     def test_failing_to_enter_drain_does_not_claim_success(self):
-        """进不去排空态要说出来 —— 否则操作者以为外部写入已经停了。"""
+        """兼容模式告警后等待，shadow 和 active 必须在等待前中止。"""
         enter = self._index(lambda x: x.startswith('if set_drain "$DRAIN_BUDGET_S"'))
-        window = "\n".join(self.lines[enter:enter + 6])
-        self.assertIn("else", window)
-        self.assertIn("⚠", window)
+        loop = self._index(lambda x: x.startswith('while [ "$waited"'))
+        # 只执行进入排空态的分支。用本地替身模拟请求失败，禁止访问 NAS。
+        script = """
+ssh() { exit 90; }
+source deploy/nas/release.sh
+PLAN_B=$1
+SHA=fixture
+DRAIN_BUDGET_S=60
+set_drain() { return 1; }
+drain_note() { echo "$*"; }
+""" + "\n".join(self.lines[enter:loop]) + '\necho "wait drain_requested=$drain_requested"'
+        for mode in ("off", "shadow", "active"):
+            with self.subTest(mode=mode):
+                result = subprocess.run(
+                    ["bash", "-c", script, "drain-test", mode], cwd=ROOT,
+                    env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=5,
+                )
+                self.assertNotIn("已让 kg-hub 拒收", result.stderr)
+                if mode == "off":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("⚠", result.stderr)
+                    self.assertEqual(result.stdout.strip(), "wait drain_requested=0")
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("必须成功进入排空态", result.stderr)
+                    self.assertEqual(result.stdout, "")
 
     def test_the_exit_path_clears_it(self):
         """中止之后让写入方白等几分钟没有任何好处。截止时间是兜底，不是正常路径。"""
