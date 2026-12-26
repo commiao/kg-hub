@@ -108,8 +108,11 @@ load_service_policy() {
     *) die "已冻结的后台任务仅能回退至兼容的 shadow 或 active 版本" ;;
   esac
   PLAN_B_COMPOSE=""
+  if [ "$PLAN_B" != off ]; then
+    PLAN_B_COMPOSE="-f deploy/raw-storage.override.yml"
+  fi
   if [ "$FROZEN" = 1 ]; then
-    PLAN_B_COMPOSE="-f deploy/plan-b.override.yml"
+    PLAN_B_COMPOSE="$PLAN_B_COMPOSE -f deploy/plan-b.override.yml"
     [ "$window_change_requested" = 0 ] || die "原文同步不使用旧图窗口"
   fi
   if [ "$RAW_SYNC" = 1 ]; then
@@ -124,8 +127,43 @@ load_service_policy() {
 require_compatible_image() {
   [ "$PLAN_B" != off ] || return 0
   [[ "$1" =~ ^[0-9a-f]{12,40}$ ]] || die "缺少方案 B 兼容镜像标签"
-  on_nas "test \"\$($DK image inspect -f '{{index .Config.Labels \"io.kg-hub.plan-b\"}}' kg-hub-server:$1)\" = 1" \
+  on_nas "test \"\$($DK image inspect -f '{{index .Config.Labels \"io.kg-hub.plan-b\"}}:{{index .Config.Labels \"io.kg-hub.raw-store\"}}' kg-hub-server:$1)\" = 1:1" \
     || die "镜像 $1 未证明兼容独立原文，拒绝切换"
+}
+
+prepare_raw_store() {
+  # Create only on the first shadow release. A missing volume after that is
+  # data loss, never a request for an empty replacement. No ACL edits.
+  [ "$PLAN_B" != off ] || return 0
+  [ "$PROJECT" = kg-hub ] || die "独立原文卷只用于已登记的项目"
+  on_nas "set -eu
+    marker='$SRC/.release-history/raw-store-v1'
+    vol=kg-hub-raw-v1
+    action=--storage-check
+    if [ ! -f \"\$marker\" ]; then
+      test '$PLAN_B:$FROZEN' = shadow:0
+      test ! -e '$DATA/ingest-backup/raw'
+      test ! -L '$DATA/ingest-backup/raw'
+      existing=\$($DK volume ls --format '{{.Name}}')
+      if printf '%s\n' \"\$existing\" | grep -Fxq \"\$vol\"; then exit 1; fi
+      $DK volume create --driver local --label io.kg-hub.store=raw-v1 \"\$vol\" >/dev/null
+      action=--storage-init
+    fi
+    actual=\$($DK volume inspect -f '{{.Driver}}:{{if .Options}}1{{else}}0{{end}}:{{index .Labels \"io.kg-hub.store\"}}:{{.Scope}}' \"\$vol\")
+    test \"\$actual\" = local:0:raw-v1:local
+    users=\$($DK ps -a --filter volume=\$vol --format '{{.Names}}')
+    case \"\$users\" in ''|kg-hub-server) ;; *) exit 1 ;; esac
+    $DK run --rm --network none --read-only --log-driver none \
+      --mount type=volume,src=\$vol,dst=/raw-store,volume-nocopy \
+      --mount type=bind,src='$DATA/ingest-backup',dst=/backup,readonly \
+      --entrypoint python kg-hub-server:$SHA -B deploy/nas/plan_b.py \"\$action\"
+    $DK run --rm --network none --read-only --log-driver none --user 65534:65534 --cap-drop ALL \
+      --mount type=volume,src=\$vol,dst=/raw-store,volume-nocopy \
+      --entrypoint python kg-hub-server:$SHA -B deploy/nas/plan_b.py --storage-deny
+    if [ \"\$action\" = --storage-init ]; then
+      mkdir -p '$SRC/.release-history'
+      touch \"\$marker\"
+    fi" || die "原文卷或历史目录未通过检查，请保留现场核账，禁止用空卷替换"
 }
 
 check_plan_b_candidate() {
@@ -146,6 +184,7 @@ check_plan_b_candidate() {
       printf '%s' \"\$resolved\" | $DK run --rm -i --read-only --network none --log-driver none \
         --entrypoint python kg-hub-server:\$tag -B deploy/nas/plan_b.py '$PLAN_B' '$RAW_SYNC' '$PRUNE_POLICY' '$DATA'
     done" || die "方案 B 配置、原文凭证或回滚能力未通过验证"
+  prepare_raw_store
   if [ "$FROZEN" = 1 ]; then
     on_nas "set -eu
       test ! -L '$DATA/raw-sync-state'
@@ -321,6 +360,11 @@ verify_service_policy() {
     [[ "$id" =~ ^[0-9a-f]{12,64}$ && "$state" = running ]] || return 1
     actual=$(on_nas "$DK inspect -f '{{.Image}}' $id") || return 1
     [ "$actual" = "$image" ] || return 1
+    if [ "$svc" = kg_hub_server ]; then
+      actual=$(on_nas "$DK inspect -f '{{range .Mounts}}{{if eq .Destination \"/raw-store\"}}{{.Type}}:{{.Name}}:{{.RW}}{{end}}{{end}}' $id") || return 1
+      [ "$actual" = volume:kg-hub-raw-v1:true ] || return 1
+      on_nas "$DK exec $id python -B deploy/nas/plan_b.py --storage-check" || return 1
+    fi
     if [ "$FROZEN" = 1 ] && [ "$svc" = refinery ]; then
       actual=$(on_nas "$DK inspect -f '{{json .Config.Cmd}}' $id") || return 1
       [ "$actual" = '["python","-m","tools.raw_sync"]' ] || return 1

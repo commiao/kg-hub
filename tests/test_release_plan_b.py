@@ -12,7 +12,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from deploy.nas.plan_b import check_archive, validate, wait_for_sync
+from deploy.nas.plan_b import check_archive, check_denied, check_storage, validate, wait_for_sync
 
 BASE = "kg_hub_server device_liveness watchdog"
 RAW = '["python","-m","tools.raw_sync"]'
@@ -37,6 +37,8 @@ on_nas() {
         *' start '*) echo "start ${1##*start }" ;;
         *'touch '*) echo freeze ;;
         *'io.kg-hub.plan-b'*) [ "$COMPAT" = 1 ] ;;
+        *'.Destination'*'/raw-store'*) echo volume:kg-hub-raw-v1:true ;;
+        *' --storage-check') : ;;
         *' up -d '*) echo "up ${1##*--no-build }" ;;
         *'.HostConfig.RestartPolicy'*) echo "$RESTART" ;;
         *'.Image}}'*|*'.Id}}'*) echo image ;;
@@ -64,6 +66,45 @@ esac
 
 
 class ReleasePolicyTests(unittest.TestCase):
+    def test_raw_volume_lifecycle_uses_local_exclusive_storage_once(self):
+        script = r"""
+source deploy/nas/release.sh
+SHA=bbbbbbbbbbbb
+PROJECT=kg-hub
+DATA=$SRC
+DK=fake
+on_nas() { bash -c "$(declare -f fake)
+$1"; }
+fake() {
+    case "$*" in
+        'volume ls '*) : ;;
+        'volume create '*) echo created >&3 ;;
+        'volume inspect '*) echo "$META" ;;
+        'ps -a '*) echo "$USERS" ;;
+        'run '*--storage-init) echo initialized ;;
+        'run '*--storage-check) echo checked ;;
+        'run '*--storage-deny) echo denied ;;
+        *) exit 99 ;;
+    esac
+}
+PLAN_B=$TEST_MODE
+prepare_raw_store 3>&1
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            def run(mode="shadow", meta="local:0:raw-v1:local", users="", ok=True):
+                result = subprocess.run(["bash", "-c", script], cwd=ROOT, capture_output=True,
+                    text=True, env={"PATH": os.environ["PATH"], "KG_HUB_NAS_SRC": tmp,
+                                    "META": meta, "USERS": users, "TEST_MODE": mode})
+                self.assertEqual(result.returncode == 0, ok, result.stderr)
+                return result.stdout.splitlines()
+            self.assertEqual(run("off"), [])
+            run("active", ok=False)
+            self.assertEqual(run(), ["created", "initialized", "denied"])
+            self.assertEqual(run("active", users="kg-hub-server"), ["checked", "denied"])
+            for info in ("", "local:1:raw-v1:local", "nfs:0:raw-v1:local"):
+                self.assertNotIn("created", run(meta=info, ok=False))
+            run(users="kg-hub-server\nunexpected", ok=False)
+
     def plan(self, states="", policy="KG_HUB_PLAN_B=active", services="", *, mode="release",
              op="abort", command=LEGACY, frozen=False, compat=True, fails=False, after="", restart="no",
              previously_enabled=False):
@@ -213,6 +254,8 @@ on_nas() {
         *" --before-active") echo before-active ;;
         *" --archive-ready") echo canary-verified ;;
         *'then echo frozen'*) echo frozen ;;
+        *'marker='*'raw-store-v1'*) : ;;
+        *'.Destination'*'/raw-store'*) echo volume:kg-hub-raw-v1:true ;;
         *' --sync-ready '*) echo synced ;;
         *' up -d '*) echo "provider ${1##*--no-build }" ;;
         *"grep '^KG_HUB_IMAGE_TAG_PREV="*) echo bbbbbbbbbbbb ;;
@@ -333,14 +376,57 @@ class PlanBConfigTests(unittest.TestCase):
                   "KG_HUB_RAW_TOKEN": "write", "KG_HUB_RAW_READ_TOKEN": "read"}
         server["KG_HUB_INGEST_BACKUP_PATH"] = "/backup/ingest-backup.jsonl"
         mount = {"type": "bind", "source": "/data/ingest-backup", "target": "/backup"}
-        config = {"services": {"kg_hub_server": {"environment": server, "volumes": [mount]},
-                               "watchdog": {"environment": server}, "refinery": {}}}
+        storage = yaml.safe_load((ROOT / "deploy/raw-storage.override.yml").read_text())
+        raw, = storage["services"]["kg_hub_server"]["volumes"]
+        config = {"volumes": storage["volumes"], "services": {
+            "kg_hub_server": {"environment": server, "volumes": [mount, raw]},
+            "watchdog": {"environment": server}, "refinery": {}}}
         validate(config, "shadow", "0", "preserve", "/data")
+        for field, val in (("read_only", True), ("target", "/backup/raw"),
+                           ("type", "bind"), ("volume", {}), ("source", "other")):
+            config["services"]["kg_hub_server"]["volumes"] = [mount, dict(raw, **{field: val})]
+            with self.assertRaises(ValueError):
+                validate(config, "shadow", "0", "preserve", "/data")
+        config["services"]["kg_hub_server"]["volumes"] = [mount, raw]
+        config["services"]["refinery"]["volumes"] = [raw]
+        with self.assertRaises(ValueError):
+            validate(config, "shadow", "0", "preserve", "/data")
+        config["services"]["refinery"].clear()
         for key in ("KG_HUB_API_TOKEN", "KG_HUB_MODEL_GATEWAY_TOKEN", "KG_HUB_RAW_VPS_TOKEN"):
             server[key] = "write"
             with self.assertRaises(ValueError):
                 validate(config, "shadow", "0", "preserve", "/data")
             del server[key]
+
+    def test_private_storage_never_adopts_legacy_or_recreates_lost_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, legacy = Path(tmp) / "volume", Path(tmp) / "old"
+            root.mkdir()
+            with self.assertRaises(FileNotFoundError):
+                check_storage(False, root, legacy)
+            legacy.symlink_to("broken")
+            with self.assertRaises(ValueError):
+                check_storage(True, root, legacy)
+            legacy.unlink()
+            check_storage(True, root, legacy)
+            check_storage(False, root, legacy)
+            with self.assertRaises(ValueError):
+                check_denied(root)
+            with self.assertRaises(ValueError):
+                check_storage(True, root, legacy)
+            db = root / "raw" / "raw-archive.sqlite3"
+            db.touch(mode=0o600)
+            check_storage(False, root, legacy)
+            db.chmod(0o644)
+            with self.assertRaises(ValueError):
+                check_storage(False, root, legacy)
+            db.unlink()
+            db.symlink_to("broken")
+            with self.assertRaises(ValueError):
+                check_storage(False, root, legacy)
+            (root / "raw").chmod(0o755)
+            with self.assertRaises(ValueError):
+                check_storage(False, root, legacy)
 
 
 if __name__ == "__main__":

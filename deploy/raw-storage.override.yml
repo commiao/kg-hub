@@ -1,0 +1,13 @@
+# Only shadow/active. Do not let Compose create an empty replacement on loss.
+volumes:
+  raw_store:
+    external: true
+    name: kg-hub-raw-v1
+services:
+  kg_hub_server:
+    volumes:
+      - type: volume
+        source: raw_store
+        target: /raw-store
+        volume:
+          nocopy: true

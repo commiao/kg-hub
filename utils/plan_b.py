@@ -136,7 +136,7 @@ async def handle(request, body_type, driver_factory, backup_path, drain, start, 
                   or type(data.get("ranked", False)) is not bool):
                 return error("invalid_options", 400)
             validating = False
-            return await read(op, data, driver_factory, Path(backup_path).parent / "raw")
+            return await read(op, data, driver_factory, raw_archive.archive_directory(backup_path))
         b = body_type(**data)
         if not valid_source(op, b) or b.origin_project not in projects():
             return error("source_not_allowed", 403)
@@ -148,7 +148,7 @@ async def handle(request, body_type, driver_factory, backup_path, drain, start, 
             start()
         try:
             fn = raw_archive.status if status_only else raw_archive.archive
-            result = await fn(driver_factory(), b, backup_dir=Path(backup_path).parent / "raw")
+            result = await fn(driver_factory(), b, backup_dir=raw_archive.archive_directory(backup_path))
             if result is None and status_only:
                 return JSONResponse({"status": "missing"}, status_code=404)
             # task-hub commits its mark for any 2xx, including an accidental 202.
@@ -247,7 +247,7 @@ async def read(op, data, driver_factory, directory):
 
 async def trusted(driver, project, backup_path, *, probe=False):
     """Only exact bytes registered in this server image can enter SessionStart."""
-    from utils.raw_archive import query, confirmed
+    from utils.raw_archive import query, confirmed, archive_directory
     if not backup_path:
         raise RuntimeError("backup required")
     picked = []
@@ -257,7 +257,7 @@ async def trusted(driver, project, backup_path, *, probe=False):
             ("AND n.source_obs_id = $canary " if probe else "") +
             FIELDS + f"LIMIT {len(DOCS) + 1}", project="kg-hub",
             **({"canary": "docs/ONBOARDING.md"} if probe else {})), 3)
-        for row in await confirmed(Path(backup_path).parent / "raw", rows):
+        for row in await confirmed(archive_directory(backup_path), rows):
             path = row["source_obs_id"]
             doc = DOCS.get(path)
             if not doc or doc["scope"] not in ("global", "project:" + project):

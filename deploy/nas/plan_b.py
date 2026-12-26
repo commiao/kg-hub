@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import time
 
@@ -33,6 +34,25 @@ def validate(config, mode, sync, prune, data_root):
     bind("kg_hub_server", "/backup", "ingest-backup", False)
     if server["KG_HUB_INGEST_BACKUP_PATH"] != "/backup/ingest-backup.jsonl":
         raise ValueError("unmounted archive")
+    volumes = config.get("volumes", {})
+    raw = volumes.get("raw_store", {})
+    if (raw.get("external") is not True or raw.get("name") != "kg-hub-raw-v1"
+            or raw.get("driver_opts") or raw.get("driver")):
+        raise ValueError("missing dedicated archive volume")
+    users = []
+    for name, service in services.items():
+        for mount in service.get("volumes", []):
+            target = mount["target"]
+            if (mount.get("source") == "raw_store"
+                    or volumes.get(mount.get("source"), {}).get("name") == raw["name"]
+                    or target == "/raw-store" or target.startswith("/raw-store/")):
+                if (mount["type"] != "volume" or mount.get("source") != "raw_store"
+                        or target != "/raw-store" or mount.get("read_only")
+                        or mount.get("volume") != {"nocopy": True}):
+                    raise ValueError("unsafe archive mount")
+                users.append(name)
+    if users != ["kg_hub_server"]:
+        raise ValueError("archive must be exclusive to the server")
     if mode == "shadow" and not services["refinery"].get("profiles"):
         return
     if any(env["KG_HUB_BACKGROUND_FROZEN"] != "1" for env in (server, watcher)):
@@ -68,6 +88,39 @@ def validate(config, mode, sync, prune, data_root):
                 or any(not re.fullmatch(r"[\w.-]+", p.strip()) or p.strip().lower() == "unknown"
                        for p in server["KG_HUB_RAW_PROJECTS"].split(","))):
             raise ValueError("invalid lower bound or projects")
+
+
+def check_storage(initialize=False, root=Path("/raw-store"), legacy=Path("/backup/raw")):
+    if os.path.lexists(legacy):
+        raise ValueError("review existing archive before migration")
+    directory = root / "raw"
+    if initialize:
+        if any(root.iterdir()):
+            raise ValueError("expected empty volume")
+        directory.mkdir(mode=0o700)
+    info = directory.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700
+            or info.st_uid != os.geteuid()):
+        raise ValueError("unsafe receipt directory")
+    for entry in directory.iterdir():
+        info = entry.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1 or info.st_mode & 0o077):
+            raise ValueError("unsafe receipt file")
+
+
+def check_denied(root=Path("/raw-store")):
+    # The unprivileged process must not be able to replace the directory
+    # or list/access receipts. A missing directory is not a passing test.
+    directory = root / "raw"
+    if (os.geteuid() == 0 or not root.is_dir() or os.access(root, os.W_OK)
+            or any(os.access(directory, flag) for flag in (os.R_OK, os.W_OK, os.X_OK))):
+        raise ValueError("unprivileged access to archive")
+    try:
+        os.listdir(directory)
+    except PermissionError:
+        return
+    raise ValueError("unprivileged listing of archive")
 
 
 def check_archive(before_activation):
@@ -106,7 +159,11 @@ def wait_for_sync(started, path=Path("/state/status.json"), timeout=120):
 
 if __name__ == "__main__":
     try:
-        if sys.argv[1] in ("--before-active", "--archive-ready"):
+        if sys.argv[1] == "--storage-deny":
+            check_denied()
+        elif sys.argv[1] in ("--storage-init", "--storage-check"):
+            check_storage(sys.argv[1] == "--storage-init")
+        elif sys.argv[1] in ("--before-active", "--archive-ready"):
             check_archive(sys.argv[1] == "--before-active")
         elif sys.argv[1] == "--sync-ready":
             wait_for_sync(int(sys.argv[2]))
