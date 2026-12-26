@@ -168,6 +168,9 @@ prepare_raw_store() {
 
 check_plan_b_candidate() {
   [ "$PLAN_B" != off ] || return 0
+  # Check the existing provider before initializing a volume or draining.
+  service_inventory | awk '$1 == "kg_hub_server" && $2 == "running" { n++ } END { exit n != 1 }' \
+    || die "无法唯一确认当前运行中的 Compose 服务端"
   require_compatible_image "$SHA"
   require_compatible_image "$PREV"
   if [ "$PLAN_B" = active ]; then
@@ -373,7 +376,19 @@ verify_service_policy() {
 }
 
 service_inventory() {
-  on_nas "$DK ps -a --filter 'label=com.docker.compose.project=$PROJECT' --format '{{.Label \"com.docker.compose.service\"}} {{.State}} {{.ID}}'"
+  # An auxiliary process can inherit the server's project and service
+  # labels without being a Compose replica. Never accept it as the provider.
+  # Keep all worker rows, including unmanaged ones, for retirement checks.
+  local format='{{.Label "com.docker.compose.service"}} {{.State}} {{.ID}} {{.Names}} {{if .Label "com.docker.compose.config-hash"}}managed{{else}}unmanaged{{end}}'
+  on_nas "$DK ps -a --filter 'label=com.docker.compose.project=$PROJECT' --format '$format'" |
+    awk '
+      $1 == "kg_hub_server" {
+        if (NF != 5) exit 1
+        if ($4 != "kg-hub-server" && $5 == "unmanaged") next
+        if ($4 != "kg-hub-server" || $5 != "managed" || ++servers > 1) exit 1
+      }
+      { print $1, $2, $3 }
+    '
 }
 
 # Preserve deliberately stopped background jobs on ordinary upgrades and
