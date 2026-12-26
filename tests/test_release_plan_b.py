@@ -129,9 +129,9 @@ prepare_raw_store 3>&1
             self.assertIn("up-plan " + BASE, self.plan(states, policy=""))
 
     def test_off_checkpoint_keeps_foreground_and_report_only(self):
-        inventory = ("kg_hub_server running\nwatchdog running\ndevice_liveness running\n"
+        inventory = ("kg_hub_server running 111111111111 kg-hub-server managed\nwatchdog running\ndevice_liveness running\n"
                      "weekly_report running\ningester exited\nrefinery exited\njournal_prune exited\n"
-                     "kg-hub-templog running")
+                     "kg_hub_server running 222222222222 sidecar unmanaged")
         lines = self.plan(inventory, policy="")
         self.assertEqual(lines, ["policy off 0 preserve 0", "up-plan " + BASE + " weekly_report",
                                  "rollback-plan "])
@@ -224,9 +224,50 @@ prepare_raw_store 3>&1
         lines = self.plan(op="revert", compat=False, fails=True)
         self.assertFalse(any(l.startswith("up ") for l in lines))
 
+    def test_server_requires_its_compose_identity_even_with_shared_service_labels(self):
+        app = "kg_hub_server running 111111111111 kg-hub-server managed"
+        aux = "kg_hub_server running 222222222222 sidecar unmanaged"
+        other = "watchdog running 333333333333\ndevice_liveness running 444444444444"
+        for mode in ("shadow", "active"):
+            policy = "KG_HUB_PLAN_B=" + mode
+            for rows in ([app, aux], [aux, app], [app]):
+                self.plan(policy=policy, op="verify", after="\n".join([*rows, other]))
+            for rows in ([aux], [app, aux.replace("unmanaged", "managed")],
+                         [app.replace(" managed", " unmanaged")], [app.replace("running", "exited"), aux],
+                         [app.replace("kg-hub-server", "wrong")], [app, app]):
+                self.plan(policy=policy, op="verify", after="\n".join([*rows, other]), fails=True)
+        self.plan(op="verify", after="\n".join([app, other, "refinery running 555555555555 sidecar unmanaged"]),
+                  fails=True)
+
+    def test_provider_ambiguity_stops_before_creating_storage(self):
+        script = r"""
+source deploy/nas/release.sh
+PLAN_B=shadow
+PREV=aaaaaaaaaaaa
+SHA=bbbbbbbbbbbb
+on_nas() {
+    case "$1" in
+        *" ps -a "*".Names"*"com.docker.compose.config-hash"*) printf '%s\n' "$STATES" ;;
+        *" ps -a "*) return 1 ;;
+        *) : ;;
+    esac
+}
+prepare_raw_store() { echo initialized; }
+check_plan_b_candidate
+"""
+        app = "kg_hub_server running 111111111111 kg-hub-server managed"
+        aux = "kg_hub_server running 222222222222 sidecar unmanaged"
+        for rows, ok in (([app, aux], True), ([aux], False), ([app, app], False),
+                         ([app, aux.replace("unmanaged", "managed")], False), ([], False)):
+            proc = subprocess.run(["bash", "-c", script], cwd=ROOT, capture_output=True, text=True,
+                                  env={"PATH": os.environ["PATH"], "STATES": "\n".join(rows)})
+            self.assertEqual(proc.returncode == 0, ok, proc.stderr)
+            self.assertEqual(proc.stdout.splitlines(), ["initialized"] if ok else [])
+
     def test_live_verification_requires_matching_worker_and_stopped_legacy(self):
         enabled = "KG_HUB_PLAN_B=active\nKG_HUB_RAW_SYNC=1"
-        after = "\n".join(f"{s} running {i:012x}" for i, s in enumerate((BASE + " refinery").split(), 1))
+        after = "kg_hub_server running 111111111111 kg-hub-server managed\n" + "\n".join(
+            f"{s} running {i:012x}" for i, s in enumerate(("device_liveness", "watchdog", "refinery"), 2))
         self.plan(policy=enabled, op="verify", command=RAW, after=after)
         self.plan(policy=enabled, op="verify", command=LEGACY, after=after, fails=True)
         self.plan(policy=enabled, op="verify", command=RAW, after=after+"\ningester running 111111111111",
@@ -260,7 +301,7 @@ on_nas() {
         *' up -d '*) echo "provider ${1##*--no-build }" ;;
         *"grep '^KG_HUB_IMAGE_TAG_PREV="*) echo bbbbbbbbbbbb ;;
         *"grep '^KG_HUB_IMAGE_TAG="*) echo aaaaaaaaaaaa ;;
-        *" ps -a "*) printf '%s\n' "kg_hub_server running 111111111111" \
+        *" ps -a "*) printf '%s\n' "kg_hub_server running 111111111111 kg-hub-server managed" \
                        "watchdog running 222222222222" "device_liveness running 333333333333" \
                        "refinery running 444444444444" "weekly_report exited 555555555555" ;;
         *'.Config.Cmd'*) echo '["python","-m","tools.raw_sync"]' ;;
