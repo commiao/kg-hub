@@ -1,6 +1,6 @@
 """Model-free RawEpisode writes, isolated from Graphiti's extraction state.
 
-All NAS workers must mount the same private, local backup_dir. Its flock covers
+Only the NAS server mounts the private receipt volume. Its flock covers
 both stores. SQLite commits the exact input before the single Cypher mutation,
 then a separate receipt only after reading the active node back by UUID.
 """
@@ -17,6 +17,7 @@ import logging
 import os
 from pathlib import Path
 import sqlite3
+import stat
 from uuid import NAMESPACE_URL, uuid5
 
 from utils.origin import derive_all
@@ -29,6 +30,25 @@ class ArchiveConflict(Exception):
 
 class ArchiveUnavailable(RuntimeError):
     """The receipt store could not establish which versions may be delivered."""
+
+
+def archive_directory(backup_path):
+    """NAS receipts must never fall back to the legacy shared backup bind."""
+    parent = Path(backup_path).parent
+    if not parent.is_relative_to("/backup"):
+        # Standalone development and tests use private temporary directories.
+        return parent / "raw"
+    root = Path("/raw-store")
+    # ismount() misses bind mounts on the same filesystem.
+    mounts = Path("/proc/self/mountinfo").read_text().splitlines()
+    if not any(line.split()[4] == str(root) for line in mounts):
+        raise ArchiveUnavailable("missing private receipt volume")
+    directory = root / "raw"
+    info = directory.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o700):
+        raise ArchiveUnavailable("invalid receipt directory")
+    return directory
 
 
 # The installed FalkorDriver logs its entire parameter map on query errors.

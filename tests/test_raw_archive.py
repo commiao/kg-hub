@@ -19,6 +19,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from utils import raw_archive as raw
 
 
+class StorageTests(unittest.TestCase):
+    def test_nas_never_uses_the_shared_archive_directory(self):
+        from types import SimpleNamespace
+        import stat
+        backup = "/backup/ingest-backup.jsonl"
+        with patch.object(Path, "read_text", return_value="1 2 3:4 / /backup rw"):
+            with self.assertRaises(raw.ArchiveUnavailable):
+                raw.archive_directory(backup)
+        info = SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_uid=os.geteuid())
+        with patch.object(Path, "read_text", return_value="1 2 3:4 / /raw-store rw"), \
+                patch.object(Path, "lstat", return_value=info):
+            self.assertEqual(raw.archive_directory(backup), Path("/raw-store/raw"))
+            info.st_mode |= 0o040
+            with self.assertRaises(raw.ArchiveUnavailable):
+                raw.archive_directory(backup)
+
+
 class Body(dict):
     def model_dump(self, *, mode):
         assert mode == "json"

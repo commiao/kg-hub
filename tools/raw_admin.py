@@ -44,7 +44,7 @@ async def run(args):
     from utils import raw_archive, plan_b
     if not INGEST_BACKUP_PATH or plan_b.MODE == "off" or args.project not in plan_b.projects():
         raise ValueError("archive not configured")
-    directory = Path(INGEST_BACKUP_PATH).parent / "raw"
+    directory = raw_archive.archive_directory(INGEST_BACKUP_PATH)
     data, state = inspect(directory, args.uuid, args.sha256, args.project)
     if not args.apply:
         print(json.dumps(state))

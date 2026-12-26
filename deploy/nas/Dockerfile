@@ -4,7 +4,7 @@ FROM python:3.13-slim
 
 # Only images with the raw receipt API and the guarded refinery replacement
 # may be selected for Plan B, including during automatic rollback.
-LABEL io.kg-hub.plan-b="1"
+LABEL io.kg-hub.plan-b="1" io.kg-hub.raw-store="1"
 
 WORKDIR /app
 
