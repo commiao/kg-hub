@@ -23,6 +23,13 @@ def validate(config, mode, sync, prune, data_root):
             or len(set(tokens)) != len(tokens)
             or any(not re.fullmatch(r"[!-~]+", token) for token in tokens)):
         raise ValueError("missing or overlapping credentials")
+    task_only = server.get("KG_HUB_RAW_TASK_WRITE_ONLY", "0")
+    if task_only not in ("0", "1"):
+        raise ValueError("invalid task writer policy")
+    if task_only == "1" and (
+            not server.get("KG_HUB_RAW_TASK_TOKEN", "").strip()
+            or "task-hub" in {v.strip() for v in server["KG_HUB_RAW_PROJECTS"].split(",")}):
+        raise ValueError("isolated task writer needs a dedicated token and no shared read grant")
 
     def bind(service, target, source, read_only):
         mounts = [v for v in services[service]["volumes"] if v["target"] == target]

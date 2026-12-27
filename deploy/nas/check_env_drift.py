@@ -58,7 +58,7 @@ MACHINE_KEYS = frozenset({
     "KG_HUB_IMAGE_TAG_PREV",
     # Release policy is checked on the NAS against Compose and live containers.
     "KG_HUB_PLAN_B", "KG_HUB_RAW_SYNC", "KG_HUB_PLAN_B_PRUNE",
-    "KG_HUB_RAW_PROJECTS", "KG_HUB_RAW_START_ID",
+    "KG_HUB_RAW_PROJECTS", "KG_HUB_RAW_START_ID", "KG_HUB_RAW_TASK_WRITE_ONLY",
 })
 
 SSH = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=25"]
