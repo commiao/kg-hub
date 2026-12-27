@@ -48,7 +48,10 @@ def frozen():
 
 
 def projects():
-    return {p.strip() for p in os.getenv("KG_HUB_RAW_PROJECTS", "").split(",") if p.strip()}
+    allowed = {p.strip() for p in os.getenv("KG_HUB_RAW_PROJECTS", "").split(",") if p.strip()}
+    if os.getenv("KG_HUB_RAW_TASK_WRITE_ONLY", "0") != "0":
+        allowed.discard("task-hub")
+    return allowed
 
 
 def authorize(op, token, master):
@@ -138,7 +141,13 @@ async def handle(request, body_type, driver_factory, backup_path, drain, start, 
             validating = False
             return await read(op, data, driver_factory, raw_archive.archive_directory(backup_path))
         b = body_type(**data)
-        if not valid_source(op, b) or b.origin_project not in projects():
+        if not valid_source(op, b):
+            return error("source_not_allowed", 403)
+        # Only the task principal can reach these two routes. This grant never
+        # authorizes search, fetch, canonical context, or ordinary observation writes.
+        isolated_task = (op in ("task", "task/status") and b.origin_project == "task-hub"
+                         and os.getenv("KG_HUB_RAW_TASK_WRITE_ONLY") == "1")
+        if not isolated_task and b.origin_project not in projects():
             return error("source_not_allowed", 403)
         validating = False
         status_only = op == "status" or op.endswith("/status")

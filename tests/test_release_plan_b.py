@@ -423,6 +423,20 @@ class PlanBConfigTests(unittest.TestCase):
             "kg_hub_server": {"environment": server, "volumes": [mount, raw]},
             "watchdog": {"environment": server}, "refinery": {}}}
         validate(config, "shadow", "0", "preserve", "/data")
+        server["KG_HUB_RAW_TASK_WRITE_ONLY"] = "1"
+        with self.assertRaises(ValueError):
+            validate(config, "shadow", "0", "preserve", "/data")
+        server["KG_HUB_RAW_TASK_TOKEN"] = "task"
+        validate(config, "shadow", "0", "preserve", "/data")
+        for key, val in (("KG_HUB_RAW_PROJECTS", "kg-hub, task-hub"),
+                         ("KG_HUB_RAW_TASK_TOKEN", "read"),
+                         ("KG_HUB_RAW_TASK_WRITE_ONLY", "yes")):
+            saved = server[key]
+            server[key] = val
+            with self.assertRaises(ValueError):
+                validate(config, "shadow", "0", "preserve", "/data")
+            server[key] = saved
+        del server["KG_HUB_RAW_TASK_WRITE_ONLY"], server["KG_HUB_RAW_TASK_TOKEN"]
         for field, val in (("read_only", True), ("target", "/backup/raw"),
                            ("type", "bind"), ("volume", {}), ("source", "other")):
             config["services"]["kg_hub_server"]["volumes"] = [mount, dict(raw, **{field: val})]

@@ -38,10 +38,12 @@
 | 令牌变量 | 路径 | 入选条件 |
 |---|---|---|
 | KG_HUB_RAW_TOKEN | ingest、status | 有可核验来源、会话与项目的 decision / bugfix，发送前执行过滤与隔离 |
-| KG_HUB_RAW_TASK_TOKEN | task、task/status | 任务系统将 KGHUB_INGEST 指向新地址，其专用客户端的 KG_HUB_API_TOKEN 使用此值。既有客户端不带项目，限定在 task-hub 分区。中途记录标记为 interim |
+| KG_HUB_RAW_TASK_TOKEN | task、task/status | 任务专用写入和核对同一份输入的签收。固定 task-hub 分区。中途记录标记为 interim |
 | KG_HUB_RAW_VPS_TOKEN | vps、vps/status | openclaw 分区，限明确列出的有第一方出处的胶囊。独立 KG_HUB_RAW_VPS_STATE 包含 version=1、after_epoch、allow 和 receipts。历史水印不动 |
 | KG_HUB_RAW_CANONICAL_TOKEN | canonical、canonical/status | 只接收注册文档，名称、路径与内容必须和服务镜像一致 |
 | KG_HUB_RAW_READ_TOKEN | search、episode | 请求包含 project，以及 q 或 uuid。默认每次 3 条，最多 15 条。仅返回活动且签收的当前版本 |
+
+仅接入任务写入时，保留原有 `KG_HUB_RAW_PROJECTS` 读者范围，不能加入 task-hub。单独配置专用任务写入凭据和 `KG_HUB_RAW_TASK_WRITE_ONLY=1`。普通读取、观测写入和默认上下文均不获得任务权限。投递方只接收任务专用凭据，不能导入服务端整份配置。切换前核对任务标记和待发差集。用同一份输入向 task/status 核对签收，另在受控归档主机复核内容摘要及可检索性。回退先暂停发送方，保留已有签收，旧镜像不识别该开关时应拒绝任务写入。禁止扩大白名单来恢复写入。
 
 先在目标提交的检出中预览 `python -m tools.raw_canonical --revision <完整主干提交> docs/ONBOARDING.md`。核对获准的文件与摘要后，在文档发布范围内使用同一清单和 `--apply`。生效版本与镜像不符的内容不会注入。注册清单在 utils/canonical_docs.py。会话启动只读取匹配项目或全局的可信文档，空缺不补普通观测。
 

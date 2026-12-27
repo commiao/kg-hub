@@ -86,6 +86,41 @@ class Api(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("secret", r.text)
                 self.assertEqual(server.active_extractions(), 0)
 
+    async def test_isolated_task_delivery_never_grants_read_access(self):
+        data = dict(name="task-hub-T-0001", source_obs_id="T-0001@" + STAMP,
+                    source_description="task-hub", origin_tool="task-hub",
+                    episode_body="一次决策", reference_time=STAMP)
+        with patch.dict(os.environ, KG_HUB_RAW_PROJECTS="kg-hub",
+                        KG_HUB_RAW_TASK_WRITE_ONLY="0"), \
+                patch.object(raw_archive, "archive", AsyncMock(return_value=receipt(data))) as write, \
+                patch.object(raw_archive, "status", AsyncMock(return_value=receipt(data))) as status:
+            for mode in ("0", "bad"):
+                os.environ["KG_HUB_RAW_TASK_WRITE_ONLY"] = mode
+                for op in ("task", "task/status"):
+                    self.assertEqual((await self.post(op, "task", data)).status_code, 403)
+            write.assert_not_awaited()
+            status.assert_not_awaited()
+            os.environ["KG_HUB_RAW_TASK_WRITE_ONLY"] = "1"
+            for mode in ("shadow", "active"):
+                with patch.object(plan_b, "MODE", mode):
+                    for op in ("task", "task/status"):
+                        self.assertEqual((await self.post(op, "task", data)).status_code, 200)
+                        for token in ("read", "obs", "canon", "vps", server.API_TOKEN):
+                            self.assertEqual((await self.post(op, token, data)).status_code, 403)
+                        other = dict(data, origin_project="kg-hub")
+                        self.assertEqual((await self.post(op, "task", other)).status_code, 403)
+            for projects in ("kg-hub", "kg-hub, task-hub"):
+                os.environ["KG_HUB_RAW_PROJECTS"] = projects
+                self.assertEqual(plan_b.projects(), {"kg-hub"})
+                for token in ("read", "task"):
+                    for op in ("episode", "search"):
+                        req = dict(project="task-hub", q="test", uuid=UID)
+                        self.assertEqual((await self.post(op, token, req)).status_code, 403)
+                other = dict(OBS, origin_project="task-hub",
+                             source_description=OBS["source_description"].replace("kg-hub", "task-hub"))
+                self.assertEqual((await self.post("ingest", "obs", other)).status_code, 403)
+            self.assertEqual((write.await_count, status.await_count), (2, 2))
+
     async def test_task_hub_cannot_commit_provisional_receipt(self):
         for suffix, rev, kind in (("", STAMP, "decision"), ("-interim", "interim-23", "interim")):
             data = dict(name="task-hub-T-0001" + suffix, source_obs_id="T-0001@" + rev,
