@@ -66,6 +66,9 @@ PRODUCERS=""
 PLAN_B=off
 FROZEN=0
 RAW_SYNC=0
+TASK_ONLY=0
+TASK_PROBE=""
+PREV_IMAGE=""
 PRUNE_POLICY=preserve
 PLAN_B_COMPOSE=""
 DISABLE_IDS=""
@@ -83,21 +86,22 @@ load_service_policy() {
   policy=$(on_nas "set -eu
     cd '$SRC'
     awk -F= '
-      BEGIN { mode=\"off\"; sync=\"0\"; prune=\"preserve\" }
-      /^[[:space:]]*(export[[:space:]]+)?KG_HUB_(PLAN_B|RAW_SYNC|PLAN_B_PRUNE)([[:space:]=:]|\$)/ {
+      BEGIN { mode=\"off\"; sync=\"0\"; prune=\"preserve\"; task=\"0\" }
+      /^[[:space:]]*(export[[:space:]]+)?KG_HUB_(PLAN_B|RAW_SYNC|PLAN_B_PRUNE|RAW_TASK_WRITE_ONLY)([[:space:]=:]|\$)/ {
         if (++seen[\$1] > 1) exit 1
         if (/^KG_HUB_PLAN_B=(off|shadow|active)\$/) mode=\$2
         else if (/^KG_HUB_RAW_SYNC=[01]\$/) sync=\$2
         else if (/^KG_HUB_PLAN_B_PRUNE=(preserve|off)\$/) prune=\$2
+        else if (/^KG_HUB_RAW_TASK_WRITE_ONLY=[01]\$/) task=\$2
         else exit 1
       }
-      END { print mode, sync, prune }
+      END { print mode, sync, prune, task }
     ' .env") || die "无法确定 NAS 上的方案 B 服务策略"
   case "$policy" in
-    "off 0 preserve"|"shadow 0 preserve"|"active "[01]" preserve"|"active "[01]" off") ;;
+    "off 0 preserve "[01]|"shadow 0 preserve "[01]|"active "[01]" preserve "[01]|"active "[01]" off "[01]) ;;
     *) die "原文同步或停用清理只能由 active 独立启用" ;;
   esac
-  read -r PLAN_B RAW_SYNC PRUNE_POLICY <<< "$policy"
+  read -r PLAN_B RAW_SYNC PRUNE_POLICY TASK_ONLY <<< "$policy"
   marker=$(on_nas "if test -f '$SRC/.release-history/plan-b-active'; then echo frozen; else echo initial; fi") \
     || die "无法确认历史冻结状态"
   # A compatible shadow release restores legacy reads while production of
@@ -166,6 +170,26 @@ prepare_raw_store() {
     fi" || die "原文卷或历史目录未通过检查，请保留现场核账，禁止用空卷替换"
 }
 
+# A plan-b image label predates isolated task writes. Use the same frozen
+# checker on BOTH images, including versions that do not ship that checker.
+# Only its source travels in argv. Credentials and responses stay on the NAS.
+prepare_task_probe() {
+  local rev="$SHA"
+  [ "$mode" != rollback ] || rev=HEAD
+  TASK_PROBE=$(git -C "$REPO" show "$rev:deploy/nas/check_task_writer.py" |
+    python3 -c 'import shlex,sys
+probe = sys.stdin.read()
+if not probe.strip(): sys.exit(1)
+print(shlex.quote(probe))') || die "缺少可追溯的任务专写探针"
+  PREV_IMAGE=$(on_nas "$DK image inspect -f '{{.Id}}' kg-hub-server:$PREV") \
+    || die "无法确认回退镜像"
+  [[ "$PREV_IMAGE" =~ ^sha256:[0-9a-f]{64}$ ]] || die "回退镜像标识无效"
+  on_nas "set -eu
+    test \"\$($DK inspect -f '{{.Image}}' kg-hub-server)\" = '$PREV_IMAGE'
+    $DK exec kg-hub-server python -IB -c $TASK_PROBE --live '$TASK_ONLY'" \
+    || die "当前服务与回退标签或任务专写策略不一致，拒绝冻结切换"
+}
+
 check_plan_b_candidate() {
   [ "$PLAN_B" != off ] || return 0
   # Check the existing provider before initializing a volume or draining.
@@ -173,6 +197,9 @@ check_plan_b_candidate() {
     || die "无法唯一确认当前运行中的 Compose 服务端"
   require_compatible_image "$SHA"
   require_compatible_image "$PREV"
+  if [ "$FROZEN" = 1 ]; then
+    prepare_task_probe
+  fi
   if [ "$PLAN_B" = active ]; then
     # A shadow deployment must have already published the approved canary.
     on_nas "$DK exec kg-hub-server python -B deploy/nas/plan_b.py --before-active" \
@@ -183,9 +210,18 @@ check_plan_b_candidate() {
   on_nas "set -eu
     cd '$SRC'
     resolved=\$($DK compose -f $COMPOSE_BASE -f $COMPOSE_GATEWAY_OVERRIDE $PLAN_B_COMPOSE --profile '*' -p $PROJECT config --format json)
+    if [ '$FROZEN' = 1 ]; then
+      printf '%s' \"\$resolved\" | $DK run --rm -i --read-only --network none --log-driver none \
+        --entrypoint python kg-hub-server:$SHA -IB -c $TASK_PROBE --policy '$TASK_ONLY'
+    fi
     for tag in '$SHA' '$PREV'; do
       printf '%s' \"\$resolved\" | $DK run --rm -i --read-only --network none --log-driver none \
         --entrypoint python kg-hub-server:\$tag -B deploy/nas/plan_b.py '$PLAN_B' '$RAW_SYNC' '$PRUNE_POLICY' '$DATA'
+      if [ '$FROZEN:$TASK_ONLY' = 1:1 ]; then
+        $DK run --rm --read-only --network none --log-driver none \
+          --user 65534:65534 --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,size=32m \
+          --entrypoint python kg-hub-server:\$tag -IB -c $TASK_PROBE --image '$PLAN_B'
+      fi
     done" || die "方案 B 配置、原文凭证或回滚能力未通过验证"
   prepare_raw_store
   if [ "$FROZEN" = 1 ]; then
@@ -367,6 +403,9 @@ verify_service_policy() {
       actual=$(on_nas "$DK inspect -f '{{range .Mounts}}{{if eq .Destination \"/raw-store\"}}{{.Type}}:{{.Name}}:{{.RW}}{{end}}{{end}}' $id") || return 1
       [ "$actual" = volume:kg-hub-raw-v1:true ] || return 1
       on_nas "$DK exec $id python -B deploy/nas/plan_b.py --storage-check" || return 1
+      if [ -n "$TASK_PROBE" ]; then
+        on_nas "$DK exec $id python -IB -c $TASK_PROBE --live '$TASK_ONLY'" || return 1
+      fi
     fi
     if [ "$FROZEN" = 1 ] && [ "$svc" = refinery ]; then
       actual=$(on_nas "$DK inspect -f '{{json .Config.Cmd}}' $id") || return 1
@@ -767,6 +806,10 @@ rollback_to_previous_image() {
       die "本次只变更配置，镜像标签未变，无法用镜像回滚配置。按已核实的兼容配置恢复"
     fi
     require_compatible_image "$PREV"
+    if [ -n "$PREV_IMAGE" ]; then
+      on_nas "test \"\$($DK image inspect -f '{{.Id}}' kg-hub-server:$PREV)\" = '$PREV_IMAGE'" \
+        || die "回退镜像标签已变更，拒绝使用未验证的镜像"
+    fi
     SERVICES=$ROLLBACK_SERVICES
   fi
   provider_services

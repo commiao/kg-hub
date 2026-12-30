@@ -5,12 +5,14 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
+from starlette.background import BackgroundTask
 from starlette.responses import JSONResponse
 
 from utils import token_auth, raw_rank
@@ -157,7 +159,9 @@ async def handle(request, body_type, driver_factory, backup_path, drain, start, 
             start()
         try:
             fn = raw_archive.status if status_only else raw_archive.archive
-            result = await fn(driver_factory(), b, backup_dir=raw_archive.archive_directory(backup_path))
+            driver = driver_factory()
+            directory = raw_archive.archive_directory(backup_path)
+            result = await fn(driver, b, backup_dir=directory)
             if result is None and status_only:
                 return JSONResponse({"status": "missing"}, status_code=404)
             # task-hub commits its mark for any 2xx, including an accidental 202.
@@ -165,7 +169,13 @@ async def handle(request, body_type, driver_factory, backup_path, drain, start, 
                     or not result.get("episode_uuid") or result.get("content_hash") !=
                     hashlib.sha256(b.episode_body.encode()).hexdigest()):
                 return error("receipt_unconfirmed", 503)
-            return JSONResponse(result)
+            # Observe a new delivery only after the client has its receipt.
+            # A failed search must never cause a sender to repeat a write.
+            probe = None
+            if MODE == "active" and isolated_task and op == "task" and result["status"] == "ok":
+                probe = BackgroundTask(_observe_task_search, driver, directory, b.name,
+                                       result["episode_uuid"], result["content_hash"])
+            return JSONResponse(result, background=probe)
         finally:
             if not status_only:
                 finish()
@@ -245,13 +255,42 @@ async def read(op, data, driver_factory, directory):
     terms = list(dict.fromkeys(q.lower().split()))
     if len(terms) > 8:
         return error("too_many_terms", 400)
+    rows = await _literal_rows(driver_factory(), directory, project, terms, limit)
+    return JSONResponse({"status": "ok", "results": [excerpt(r, q) for r in rows]})
+
+
+async def _literal_rows(driver, directory, project, terms, limit):
+    from utils.raw_archive import query, confirmed
     bindings = {f"term{i}": term for i, term in enumerate(terms)}
     clause = "".join(f"AND (toLower(n.name) CONTAINS ${k} OR toLower(n.content) CONTAINS ${k}) "
                      for k in bindings)
-    rows = await asyncio.wait_for(query(driver_factory(), ACTIVE + clause + FIELDS +
+    rows = await asyncio.wait_for(query(driver, ACTIVE + clause + FIELDS +
         f"ORDER BY valid_at DESC, uuid LIMIT {limit}", project=project, **bindings), 5)
-    rows = await confirmed(directory, rows)
-    return JSONResponse({"status": "ok", "results": [excerpt(r, q) for r in rows]})
+    return await confirmed(directory, rows)
+
+
+_PROBE_LOCK = asyncio.Lock()
+
+
+async def _observe_task_search(driver, directory, name, uid, digest):
+    """One bounded internal observation. No reader grant or public response."""
+    outcome = "busy"
+    if not _PROBE_LOCK.locked():
+        async with _PROBE_LOCK:
+            try:
+                rows = await asyncio.wait_for(
+                    _literal_rows(driver, directory, "task-hub", [name.lower()], 3), 3)
+                outcome = next((str(rank) for rank, row in enumerate(rows, 1)
+                                if row["uuid"] == uid and row["content_hash"] == digest
+                                and row["project"] == "task-hub" and row["name"] == name), "miss")
+            except Exception:
+                outcome = "error"
+    # Correlate inside the archive host only. Do not log the query, task ID,
+    # episode UUID, body, original digest or driver error.
+    logging.getLogger("kg_hub.raw").info(
+        "task_search sample=%s outcome=%s observed=%s",
+        hashlib.sha256(str(uid).encode()).hexdigest()[:24], outcome,
+        datetime.now(timezone.utc).isoformat())
 
 
 async def trusted(driver, project, backup_path, *, probe=False):
