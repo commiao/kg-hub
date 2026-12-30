@@ -30,6 +30,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -336,24 +337,33 @@ def probe_openclaw(vps_host: str | None = OPENCLAW_VPS) -> list[dict]:
     #   内容产出 = kb-001 写不写胶囊(不规律,2~16 天,**不是故障**)
     #   管线卡住 = 隔离区/错误键(watchdog capsule_stale 负责)
     push_idle = None
-    push_last = ""
+    push_state = ""
+    retirement = ""
     if vps_host:
-        out, _e = sh(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", vps_host,
-                      "date +%s; stat -c %Y ~/.kg-hub-push/push.log 2>/dev/null; "
-                      "tail -1 ~/.kg-hub-push/push.log 2>/dev/null"], timeout=20)
+        # 封存后不再期待心跳。在 VPS 内核对回执、实际调度和水位，只回传时间及固定状态。
+        script = Path(__file__).with_name("vps_push_health.py").read_text(encoding="utf-8")
+        out, error = sh(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+                         "-o", "StrictHostKeyChecking=yes", vps_host,
+                         "/usr/bin/python3 -IB -c " + shlex.quote(script)], timeout=20)
         parts = out.strip().splitlines()
-        if len(parts) >= 2 and parts[0].strip().isdigit() and parts[1].strip().isdigit():
-            push_idle = max(0.0, int(parts[0]) - int(parts[1]))
-        if len(parts) >= 3:
-            push_last = parts[2].strip()
+        if not error and len(parts) in (3, 4) and all(re.fullmatch(r"[0-9]{1,12}", p) for p in parts[:2]):
+            now, stamp = map(int, parts[:2])
+            push_state = parts[2]
+            retirement = parts[3] if len(parts) == 4 else ""
+            if 0 < stamp <= now and push_state:
+                push_idle = now - stamp
     # 每 30 分钟一轮 → 静默 6h = 连丢 12 轮 = 装置死了,这才该红
-    if push_idle is None:
-        oc_state, oc_note = GREY, "读不到 VPS push.log（ssh 不通或路径变了）"
-    elif push_idle > 6 * 3600:
-        oc_state, oc_note = RED, f"直推日志静默 {human_idle(push_idle)}（每 30min 应写一行）= 装置已停"
-    elif re.search(r"\[raw\] (?:stopped|unconfirmed)\b", push_last):
+    if retirement and retirement != "KG_PUSH_RETIREMENT=verified":
+        oc_state, oc_note = RED, "直推停用状态异常，请核对调度、回执和水位"
+    elif push_idle is None:
+        oc_state, oc_note = GREY, "无法核实 VPS 直推状态"
+    elif re.search(r"\[raw\] (?:stopped|unconfirmed)\b", push_state):
         # A fresh log entry can also be an unresolved receipt, never a successful push.
         oc_state, oc_note = RED, "胶囊原文同步未确认，请核对来源清单与回执"
+    elif retirement:
+        oc_state, oc_note = GREY, "旧直推已按计划停用，调度、回执及水位一致"
+    elif push_idle > 6 * 3600:
+        oc_state, oc_note = RED, f"直推日志静默 {human_idle(push_idle)}（每 30min 应写一行）= 装置已停"
     elif push_idle > 2 * 3600:
         oc_state, oc_note = AMBER, f"直推日志 {human_idle(push_idle)}前更新，慢于 30min 周期"
     else:
@@ -364,7 +374,7 @@ def probe_openclaw(vps_host: str | None = OPENCLAW_VPS) -> list[dict]:
         "idle_human": human_idle(push_idle) if push_idle is not None else "—",
         "idle_seconds": None if push_idle is None else int(push_idle),
         "metrics": {"push_log_idle_s": None if push_idle is None else int(push_idle)},
-        "detail": f"{oc_note}｜最后日志：{push_last[-56:] or '—'}",
+        "detail": oc_note,
     })
     return nodes
 
