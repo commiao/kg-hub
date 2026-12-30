@@ -86,6 +86,43 @@ class Api(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("secret", r.text)
                 self.assertEqual(server.active_extractions(), 0)
 
+    async def test_private_task_search_after_receipt(self):
+        data = dict(name="task-hub-T-0001", source_obs_id="T-0001@" + STAMP,
+                    source_description="task-hub", origin_tool="task-hub",
+                    episode_body="confidential task body", reference_time=STAMP)
+        expected = receipt(data)
+        hit = dict(uuid=UID, project="task-hub", content_hash=expected["content_hash"],
+                   name=data["name"], content=data["episode_body"])
+        with patch.dict(os.environ, KG_HUB_RAW_PROJECTS="kg-hub", KG_HUB_RAW_TASK_WRITE_ONLY="1"), \
+                patch.object(raw_archive, "archive", AsyncMock(return_value=expected)) as write, \
+                patch.object(raw_archive, "status", AsyncMock(return_value=expected)), \
+                patch.object(raw_archive, "query", AsyncMock(return_value=[hit])) as query, \
+                patch.object(raw_archive, "confirmed", AsyncMock()) as confirmed:
+            for result, outcome in (([dict(hit, uuid="other"), hit], "2"),
+                                    ([], "miss"), ([dict(hit, content_hash="?")], "miss"),
+                                    (TimeoutError("driver secret"), "error")):
+                confirmed.side_effect = [result]
+                with self.assertLogs("kg_hub.raw", level="INFO") as log:
+                    response = await self.post("task", "task", data)
+                self.assertEqual(response.json(), expected)
+                self.assertEqual(len(log.output), 1)
+                self.assertIn("outcome=" + outcome + " observed=", log.output[0])
+                for value in (UID, data["name"], data["episode_body"], "driver secret",
+                              expected["content_hash"]):
+                    self.assertNotIn(value, log.output[0])
+                self.assertEqual(query.await_args.kwargs, dict(project="task-hub", term0="task-hub-t-0001"))
+                self.assertIn("LIMIT 3", query.await_args.args[1])
+            self.assertEqual(write.await_count, 4)
+            query.reset_mock()
+            with patch.object(plan_b, "MODE", "shadow"):
+                await self.post("task", "task", data)
+            await self.post("task/status", "task", data)
+            write.return_value = dict(expected, status="skipped")
+            await self.post("task", "task", data)
+            self.assertEqual((await self.post("search", "read",
+                              dict(project="task-hub", q=data["name"]))).status_code, 403)
+            query.assert_not_awaited()
+
     async def test_isolated_task_delivery_never_grants_read_access(self):
         data = dict(name="task-hub-T-0001", source_obs_id="T-0001@" + STAMP,
                     source_description="task-hub", origin_tool="task-hub",

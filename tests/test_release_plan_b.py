@@ -13,6 +13,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from deploy.nas.plan_b import check_archive, check_denied, check_storage, validate, wait_for_sync
+from deploy.nas import check_task_writer
 
 BASE = "kg_hub_server device_liveness watchdog"
 RAW = '["python","-m","tools.raw_sync"]'
@@ -171,7 +172,9 @@ prepare_raw_store 3>&1
 
     def test_mode_typos_and_lost_mode_fail_closed(self):
         for policy in ("KG_HUB_PLAN_B=actve", "KG_HUB_PLAN_B=off\nKG_HUB_PLAN_B=active",
-                       "export KG_HUB_PLAN_B=active", "KG_HUB_RAW_SYNC=1"):
+                       "export KG_HUB_PLAN_B=active", "KG_HUB_RAW_SYNC=1",
+                       "KG_HUB_PLAN_B=active\nKG_HUB_RAW_TASK_WRITE_ONLY=on",
+                       "KG_HUB_RAW_TASK_WRITE_ONLY=1\nKG_HUB_RAW_TASK_WRITE_ONLY=0"):
             self.assertEqual(self.plan(policy=policy, fails=True), [])
         self.plan(policy="", frozen=True, fails=True)
         self.assertIn("up-plan " + BASE,
@@ -276,7 +279,7 @@ check_plan_b_candidate
                   restart="always", fails=True)
 
 
-    def test_real_rollback_main_starts_worker_after_verified_provider_only(self):
+    def run_main(self, drain="true", failure=""):
         # Keep all calls local. Source release.sh and replace only external IO.
         script = r"""
 source deploy/nas/release.sh
@@ -288,35 +291,82 @@ refresh_drift_verdict() { :; }
 drain_note() { :; }
 set_drain() { if [ "$1" = 0 ]; then echo undrain; fi; }
 sleep() { exit 94; }
-ssh() { printf '{"active_extractions":0,"draining":%s,"drain_seconds_left":100}' "$DRAIN"; }
+git() {
+    case "$*" in
+        *' show '*'deploy/nas/check_task_writer.py') cat deploy/nas/check_task_writer.py ;;
+        'rev-parse --short='*) echo bbbbbbbbbbbb ;;
+        *) : ;;
+    esac
+}
+ssh() {
+    if [[ "$*" = *curl* ]]; then
+        printf '{"active_extractions":0,"draining":%s,"drain_seconds_left":100}' "$DRAIN"
+    fi
+}
+failed=0
+refinery=running
+if [ -n "$FAILURE" ]; then refinery=exited; fi
 on_nas() {
     case "$1" in
-        *"awk -F="*) echo "active 1 preserve" ;;
+        *"awk -F="*) if [ -n "$FAILURE" ]; then echo "active 0 preserve 1"; else echo "active 1 preserve 0"; fi ;;
+        *" --live '0'"|*" --policy '0'"*) : ;;
+        *" --live '1'")
+            echo "live $failed"
+            [ "$failed:$FAILURE" != 1:live ] ;;
+        *" --policy '1'"*)
+            # Exercise the actual remote shell loop, including quoting and both image tags.
+            /bin/sh -ec '
+                docker_test() {
+                    case "$*" in
+                        compose*) echo "{}" ;;
+                        *" -B deploy/nas/plan_b.py "*|*" --policy 1") cat >/dev/null ;;
+                        *"kg-hub-server:bbbbbbbbbbbb -IB"*" --image active") echo candidate ;;
+                        *"kg-hub-server:aaaaaaaaaaaa -IB"*" --image active") echo previous; test "$FAILURE" != previous ;;
+                        *) exit 95 ;;
+                    esac
+                }
+            '"$1" ;;
         *" --before-active") echo before-active ;;
         *" --archive-ready") echo canary-verified ;;
         *'then echo frozen'*) echo frozen ;;
         *'marker='*'raw-store-v1'*) : ;;
         *'.Destination'*'/raw-store'*) echo volume:kg-hub-raw-v1:true ;;
         *' --sync-ready '*) echo synced ;;
-        *' up -d '*) echo "provider ${1##*--no-build }" ;;
+        *' up -d '*)
+            if [ -n "$FAILURE" ] && [ "$failed" = 0 ]; then
+                failed=1
+                echo candidate-exited
+                return 1
+            fi
+            echo "provider ${1##*--no-build }" ;;
         *"grep '^KG_HUB_IMAGE_TAG_PREV="*) echo bbbbbbbbbbbb ;;
         *"grep '^KG_HUB_IMAGE_TAG="*) echo aaaaaaaaaaaa ;;
         *" ps -a "*) printf '%s\n' "kg_hub_server running 111111111111 kg-hub-server managed" \
                        "watchdog running 222222222222" "device_liveness running 333333333333" \
-                       "refinery running 444444444444" "weekly_report exited 555555555555" ;;
+                       "refinery $refinery 444444444444" "weekly_report exited 555555555555" ;;
         *'.Config.Cmd'*) echo '["python","-m","tools.raw_sync"]' ;;
         *'.HostConfig.RestartPolicy'*) echo no ;;
-        *'.Image}}'*|*'.Id}}'*) echo image ;;
-        *'curl -fsS -m 5'*) echo '{"status":"ok","plan_b":"active","raw_sync":true,"background_frozen":true}' ;;
+        test*'.Id}}'*) [ "$FAILURE" != drift ] ;;
+        *'.Image}}'*|*'.Id}}'*) printf 'sha256:%064d\n' 1 ;;
+        *'curl -fsS -m 5'*)
+            if [ -n "$FAILURE" ]; then
+                echo '{"status":"ok","plan_b":"active","raw_sync":false,"background_frozen":true}'
+            else
+                echo '{"status":"ok","plan_b":"active","raw_sync":true,"background_frozen":true}'
+            fi ;;
         *) : ;;
     esac
 }
-main --rollback
+if [ -n "$FAILURE" ]; then main; else main --rollback; fi
 """
+        return subprocess.run(["bash", "-c", script], cwd=ROOT, capture_output=True, text=True,
+                              timeout=10, env={"PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}",
+                                               "KG_HUB_DOCKER": "docker_test", "KG_HUB_NAS_SRC": str(ROOT),
+                                               "FAILURE": failure, "DRAIN": drain, "PYTHONDONTWRITEBYTECODE": "1"})
+
+    def test_real_rollback_main_starts_worker_after_verified_provider_only(self):
         for drain in ("true", "false"):
-            proc = subprocess.run(["bash", "-c", script], cwd=ROOT, capture_output=True, text=True,
-                                  timeout=10, env={"PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}",
-                                                   "DRAIN": drain, "PYTHONDONTWRITEBYTECODE": "1"})
+            proc = self.run_main(drain)
             if drain == "true":
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual(proc.stdout.splitlines(), ["before-active", "provider " + BASE, "canary-verified", "undrain", "synced"])
@@ -324,11 +374,59 @@ main --rollback
                 self.assertIn("排空窗口已失效", proc.stderr)
                 self.assertNotIn("provider", proc.stdout)
 
+    def test_distinct_image_recovers_in_same_release_after_candidate_exit(self):
+        for failure in ("previous", "drift", "live", "up"):
+            with self.subTest(failure=failure):
+                proc = self.run_main(failure=failure)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("candidate\nprevious\n", proc.stdout, proc.stderr)
+                self.assertEqual("candidate-exited" in proc.stdout, failure != "previous", proc.stderr)
+                self.assertEqual("provider " + BASE in proc.stdout, failure in ("live", "up"), proc.stderr)
+                self.assertEqual("live 1" in proc.stdout, failure in ("live", "up"), proc.stderr)
+                self.assertEqual("已回到 " + PRIOR in proc.stderr, failure == "up", proc.stderr)
+
 
 class PlanBConfigTests(unittest.TestCase):
     def setUp(self):
         self.base = yaml.safe_load((ROOT / "docker-compose.yml").read_text())["services"]
         self.active = yaml.safe_load((ROOT / "deploy/plan-b.override.yml").read_text())["services"]
+
+    def test_task_probe_checks_intent_and_keeps_live_submission_impossible(self):
+        from unittest.mock import MagicMock, patch
+        env = dict(KG_HUB_RAW_TASK_WRITE_ONLY="1", KG_HUB_RAW_PROJECTS="kg-hub",
+                   KG_HUB_RAW_READ_TOKEN="read", KG_HUB_RAW_TASK_TOKEN="writer")
+        for values in ({"KG_HUB_RAW_TASK_WRITE_ONLY": "0"}, {"KG_HUB_RAW_PROJECTS": "kg-hub, task-hub"},
+                       {"KG_HUB_RAW_READ_TOKEN": "writer"}, {"KG_HUB_RAW_TASK_TOKEN": ""}):
+            with self.assertRaises(ValueError):
+                check_task_writer.verify_policy({**env, **values}, "1")
+        with patch.dict(os.environ, env, clear=True), patch.object(check_task_writer, "HTTPConnection") as connect:
+            conn = connect.return_value
+            for bad in (0, 1, 2, 3, None):
+                conn.reset_mock()
+                responses = [MagicMock(status=200 if i == bad else code)
+                             for i, code in enumerate((404, 403, 403, 403))]
+                responses[0].read.return_value = b'{"status":"missing"}'
+                conn.getresponse.side_effect = responses
+                if bad is None:
+                    check_task_writer.live("1")
+                else:
+                    with self.assertRaises(ValueError):
+                        check_task_writer.live("1")
+                self.assertEqual(conn.close.call_count, conn.request.call_count)
+                for request in conn.request.call_args_list:
+                    self.assertIn(request.args[1], ("/api/raw/task/status", "/api/raw/search"))
+            connect.assert_called_with("127.0.0.1", 8080, timeout=10)
+
+    def test_task_image_probe_runs_without_live_secrets_or_network(self):
+        source = (ROOT / "deploy/nas/check_task_writer.py").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "kg_hub_server.py").symlink_to(ROOT / "kg_hub_server.py")
+            for mode in ("shadow", "active"):
+                proc = subprocess.run([sys.executable, "-IB", "-c", source, "--image", mode],
+                                      cwd=tmp, env={"PATH": os.environ["PATH"]},
+                                      capture_output=True, text=True, timeout=45)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertNotIn("fake-task", proc.stdout + proc.stderr)
 
     def test_guard_protects_unqualified_base_and_retired_services(self):
         for name in ("ingester", "weekly_report", "refinery"):
