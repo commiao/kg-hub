@@ -17,6 +17,7 @@ import subprocess
 import tempfile
 import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -175,9 +176,15 @@ def prepared_install_env(test):
         (target / path.name).write_text(text.rstrip() + "\n")
     stub = home / "launchd.sh"
     stub.write_text("launchd_label() { echo com.stub.label; }\nlaunchd_reload() { return 0; }\n")
+    # The full template set models a pre-retirement install. Only the drift
+    # checker's path should refer to the real checkout, never its mode or secrets.
+    config = home / ".env"
+    config.write_text("")
     env = {**os.environ, "HOME": str(home), "KG_HUB_CODE_ROOT": code, "KG_HUB_VENV": venv,
+           "KG_HUB_ENV_FILE": str(config),
            "FLEET_OPS_LAUNCHD_LIB": str(stub), "KG_HUB_FEISHU_WEBHOOK": "fixture-value"}
     env.pop("KG_HUB_GIT_REPO", None)
+    env.pop("KG_HUB_PLAN_B", None)
     return env
 
 
@@ -319,10 +326,13 @@ class InstallScriptTests(unittest.TestCase):
         """
         with tempfile.TemporaryDirectory() as home:
             (Path(home) / "Library/LaunchAgents").mkdir(parents=True)
+            config = Path(home) / ".env"
+            config.write_text("")
             done = subprocess.run(
                 ["bash", str(INSTALL), "--check"],
                 capture_output=True, timeout=60,
                 env={"PATH": "/usr/bin:/bin", "HOME": home,
+                     "KG_HUB_ENV_FILE": str(config),
                      "FLEET_OPS_LAUNCHD_LIB": self.stub_lib,
                      **self.TRIGGERING_LOCALE})
         stderr = done.stderr.decode("utf-8", "replace")
@@ -356,6 +366,28 @@ class InstallScriptTests(unittest.TestCase):
                           f"选的 locale 不触发这个病：{self.TRIGGERING_LOCALE}")
             self.assertNotIn("unbound variable", cold.stderr,
                              "对照组：C 本该不触发；不成立说明夹具有问题")
+
+    def test_rendered_fixture_is_isolated_and_active_still_rejects_retired_jobs(self):
+        with patch.dict(os.environ, KG_HUB_PLAN_B="active", KG_HUB_ENV_FILE="/unused"):
+            env = prepared_install_env(self)
+        home = Path(env["HOME"])
+        config = home / ".env"
+        self.assertEqual(env["KG_HUB_ENV_FILE"], str(config))
+        self.assertNotIn("KG_HUB_PLAN_B", env)
+
+        def check():
+            return subprocess.run(["bash", str(INSTALL), "--check"], env=env,
+                                  capture_output=True, text=True, timeout=60)
+
+        self.assertEqual(check().returncode, 0)
+        config.write_text("KG_HUB_PLAN_B=active\n")
+        stale = check()
+        self.assertEqual(stale.returncode, 1)
+        for label in ("com.kg-hub.capsule-watch", "com.kg-hub.triage-digest"):
+            self.assertIn("✗ " + label, stale.stderr)
+            path = home / "Library/LaunchAgents" / (label + ".plist")
+            path.rename(home / path.name)
+        self.assertEqual(check().returncode, 0)
 
     def test_check_mode_accepts_rendered_install_and_rejects_cadence_drift(self):
         env = prepared_install_env(self)
